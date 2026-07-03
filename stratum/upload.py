@@ -460,6 +460,10 @@ def _build_ckpt_key_fn(module: torch.nn.Module):
                 keys.append(f"model.{_without_peft_base_layer(_v)}")
                 keys.append(f"model.{_stripped}")
                 keys.append(f"model.{_without_peft_base_layer(_stripped)}")
+                keys.append(f"model.language_model.{_v}")
+                keys.append(f"model.language_model.{_without_peft_base_layer(_v)}")
+                keys.append(f"model.language_model.{_stripped}")
+                keys.append(f"model.language_model.{_without_peft_base_layer(_stripped)}")
 
         _add(pname)
         if pname == "lm_head.weight":
@@ -468,6 +472,7 @@ def _build_ckpt_key_fn(module: torch.nn.Module):
         for _prefix, _global_prefix in _layer_prefixes:
             if pname.startswith(_prefix):
                 _add(_global_prefix + pname[len(_prefix):])
+                _add("model.language_model." + _global_prefix.removeprefix("model.") + pname[len(_prefix):])
         return list(dict.fromkeys(keys))
 
     return _ckpt_keys
@@ -489,6 +494,8 @@ def _try_load_fused_experts(
     suffixes = {
         ".feed_forward.experts.gate_up_proj": ("gate_up",),
         ".feed_forward.experts.down_proj": ("down",),
+        ".mlp.experts.gate_up_proj": ("qwen_gate_up",),
+        ".mlp.experts.down_proj": ("qwen_down",),
     }
     matched_suffix = None
     for suffix in suffixes:
@@ -501,9 +508,10 @@ def _try_load_fused_experts(
     for candidate in ckpt_key_fn(pname):
         if not candidate.endswith(matched_suffix):
             continue
-        base = candidate[: -len(matched_suffix)] + ".feed_forward.experts"
+        base = candidate[: -len(matched_suffix)]
         n_experts = int(param.shape[0])
-        if matched_suffix.endswith("gate_up_proj"):
+        if matched_suffix == ".feed_forward.experts.gate_up_proj":
+            base = base + ".feed_forward.experts"
             required = [
                 key
                 for expert_idx in range(n_experts)
@@ -521,13 +529,171 @@ def _try_load_fused_experts(
                 expert_tensors.append(torch.cat([w1, w3], dim=0))
             return torch.stack(expert_tensors, dim=0)
 
-        required = [
-            f"{base}.{expert_idx}.w2.weight"
-            for expert_idx in range(n_experts)
-        ]
-        if not all(key in keys for key in required):
+        if matched_suffix == ".feed_forward.experts.down_proj":
+            base = base + ".feed_forward.experts"
+            required = [
+                f"{base}.{expert_idx}.w2.weight"
+                for expert_idx in range(n_experts)
+            ]
+            if not all(key in keys for key in required):
+                continue
+            return torch.stack([handle.get_tensor(key) for key in required], dim=0)
+
+        if matched_suffix == ".mlp.experts.gate_up_proj":
+            base = base + ".mlp.experts"
+            required = [
+                key
+                for expert_idx in range(n_experts)
+                for key in (
+                    f"{base}.{expert_idx}.gate_proj.weight",
+                    f"{base}.{expert_idx}.up_proj.weight",
+                )
+            ]
+            if not all(key in keys for key in required):
+                continue
+            expert_tensors = []
+            for expert_idx in range(n_experts):
+                gate = handle.get_tensor(f"{base}.{expert_idx}.gate_proj.weight")
+                up = handle.get_tensor(f"{base}.{expert_idx}.up_proj.weight")
+                expert_tensors.append(torch.cat([gate, up], dim=0))
+            return torch.stack(expert_tensors, dim=0)
+
+        if matched_suffix == ".mlp.experts.down_proj":
+            base = base + ".mlp.experts"
+            required = [
+                f"{base}.{expert_idx}.down_proj.weight"
+                for expert_idx in range(n_experts)
+            ]
+            if not all(key in keys for key in required):
+                continue
+            return torch.stack([handle.get_tensor(key) for key in required], dim=0)
+
+    return None
+
+
+def _try_load_fused_experts_sharded(
+    base_path,
+    weight_map: dict[str, str],
+    pname: str,
+    param: torch.nn.Parameter,
+    ckpt_key_fn,
+    resolve_shard_path=None,
+) -> "torch.Tensor | None":
+    """Reconstruct a fused MoE expert tensor from a sharded checkpoint index."""
+    from safetensors import safe_open
+
+    def _load_keys(required: list[str]) -> dict[str, torch.Tensor] | None:
+        by_shard: dict[str, list[str]] = {}
+        for key in required:
+            shard = weight_map.get(key)
+            if shard is None:
+                return None
+            by_shard.setdefault(shard, []).append(key)
+
+        out: dict[str, torch.Tensor] = {}
+        for shard, keys in by_shard.items():
+            shard_path = resolve_shard_path(shard) if resolve_shard_path else base_path / shard
+            if shard_path is None:
+                return None
+            if not shard_path.exists():
+                return None
+            with safe_open(str(shard_path), framework="pt") as handle:
+                for key in keys:
+                    out[key] = handle.get_tensor(key)
+        return out
+
+    pname = _canonical_param_name(pname)
+    suffixes = (
+        ".feed_forward.experts.gate_up_proj",
+        ".feed_forward.experts.down_proj",
+        ".mlp.experts.gate_up_proj",
+        ".mlp.experts.down_proj",
+    )
+    matched_suffix = next((suffix for suffix in suffixes if pname.endswith(suffix)), None)
+    if matched_suffix is None or param.ndim != 3:
+        return None
+
+    n_experts = int(param.shape[0])
+    for candidate in ckpt_key_fn(pname):
+        if not candidate.endswith(matched_suffix):
             continue
-        return torch.stack([handle.get_tensor(key) for key in required], dim=0)
+        base = candidate[: -len(matched_suffix)]
+
+        if matched_suffix == ".feed_forward.experts.gate_up_proj":
+            expert_base = base + ".feed_forward.experts"
+            required = [
+                key
+                for expert_idx in range(n_experts)
+                for key in (
+                    f"{expert_base}.{expert_idx}.w1.weight",
+                    f"{expert_base}.{expert_idx}.w3.weight",
+                )
+            ]
+            tensors = _load_keys(required)
+            if tensors is None:
+                continue
+            return torch.stack(
+                [
+                    torch.cat(
+                        [
+                            tensors[f"{expert_base}.{expert_idx}.w1.weight"],
+                            tensors[f"{expert_base}.{expert_idx}.w3.weight"],
+                        ],
+                        dim=0,
+                    )
+                    for expert_idx in range(n_experts)
+                ],
+                dim=0,
+            )
+
+        if matched_suffix == ".feed_forward.experts.down_proj":
+            expert_base = base + ".feed_forward.experts"
+            required = [
+                f"{expert_base}.{expert_idx}.w2.weight"
+                for expert_idx in range(n_experts)
+            ]
+            tensors = _load_keys(required)
+            if tensors is None:
+                continue
+            return torch.stack([tensors[key] for key in required], dim=0)
+
+        if matched_suffix == ".mlp.experts.gate_up_proj":
+            expert_base = base + ".mlp.experts"
+            required = [
+                key
+                for expert_idx in range(n_experts)
+                for key in (
+                    f"{expert_base}.{expert_idx}.gate_proj.weight",
+                    f"{expert_base}.{expert_idx}.up_proj.weight",
+                )
+            ]
+            tensors = _load_keys(required)
+            if tensors is None:
+                continue
+            return torch.stack(
+                [
+                    torch.cat(
+                        [
+                            tensors[f"{expert_base}.{expert_idx}.gate_proj.weight"],
+                            tensors[f"{expert_base}.{expert_idx}.up_proj.weight"],
+                        ],
+                        dim=0,
+                    )
+                    for expert_idx in range(n_experts)
+                ],
+                dim=0,
+            )
+
+        if matched_suffix == ".mlp.experts.down_proj":
+            expert_base = base + ".mlp.experts"
+            required = [
+                f"{expert_base}.{expert_idx}.down_proj.weight"
+                for expert_idx in range(n_experts)
+            ]
+            tensors = _load_keys(required)
+            if tensors is None:
+                continue
+            return torch.stack([tensors[key] for key in required], dim=0)
 
     return None
 
@@ -813,6 +979,17 @@ def stream_load_and_quantize_module(
         with open(_idx) as _f:
             _wm = _json.load(_f)["weight_map"]
 
+        def _resolve_shard_path(shard: str) -> _Path | None:
+            path = _base / shard
+            if path.exists():
+                return path
+            try:
+                fetched = _cached_file(hf_model_name, shard, cache_dir=None)
+            except OSError:
+                return None
+            fetched_path = _Path(fetched)
+            return fetched_path if fetched_path.exists() else None
+
         # Phase 1: serve cache hits without touching the checkpoint shards.
         _load_needed: list[tuple[str, torch.nn.Parameter, str]] = []
         for _n, _p in _needed:
@@ -825,9 +1002,30 @@ def stream_load_and_quantize_module(
                     _found = True
                     break
             if not _found:
-                if verbose:
-                    print(f"  stream_nf4: no checkpoint key for {_n}", flush=True)
-                return None
+                _fused = _try_load_fused_experts_sharded(
+                    _base,
+                    _wm,
+                    _n,
+                    _p,
+                    _ckpt_keys,
+                    resolve_shard_path=_resolve_shard_path,
+                )
+                if _fused is None:
+                    if verbose:
+                        print(f"  stream_nf4: no checkpoint key for {_n}", flush=True)
+                    return None
+                _fused = _fused.to(device="cpu", dtype=_p.dtype)
+                if _nf4_eligible(_p):
+                    _quantize_and_attach(_n, _p, _fused, stats)
+                    del _fused
+                    continue
+                _owner, _pname = _owner_map.get(id(_p), (None, None))
+                try:
+                    _replace_param_data(_p, _fused, owner=_owner, pname=_pname)
+                except (RuntimeError, TypeError):
+                    if verbose:
+                        print(f"  stream_nf4: can't set fused data for {_n}", flush=True)
+                    return None
 
         # Phase 2: open each shard once, process tensor by tensor.
         _shard_groups: dict[str, list[tuple[str, torch.nn.Parameter, str]]] = {}
@@ -835,8 +1033,8 @@ def stream_load_and_quantize_module(
             _shard_groups.setdefault(_wm[_ck], []).append((_n, _p, _ck))
 
         for _shard, _items in _shard_groups.items():
-            _sp = _base / _shard
-            if not _sp.exists():
+            _sp = _resolve_shard_path(_shard)
+            if _sp is None or not _sp.exists():
                 return None
             with safe_open(str(_sp), framework="pt") as _f:
                 for _n, _p, _ck in _items:

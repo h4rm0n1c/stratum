@@ -41,6 +41,7 @@ scripts/run-unified.sh python scripts/train.py \
 |---|---|---|
 | `lfm25-8b-a1b` | LiquidAI/LFM2.5-8B-A1B | MoE, primary validation target |
 | `qwen3.5` | Qwen3.5 series | Dense + linear attention, sliding window |
+| `qwen3.5-moe`, `ornith-1.0-35b` | Qwen3.5-MoE / deepreinforce-ai/Ornith-1.0-35B | Text stack under `model.language_model`, gated full attention, MoE router aux loss |
 | `llama` | Llama-family models | TinyLlama validated |
 | `qwen3` | Qwen3 dense models | Qwen3-0.6B validated |
 | `qwen3-moe` | Qwen3-MoE models | Qwen3-30B-A3B validated, router aux loss |
@@ -67,6 +68,41 @@ New models register via `@register("name")` in `stratum/model/registry.py`.
 | **MLP optimizations** | CheckpointedModule, TokenChunkedModule, MemoryFlatFrozenMLP |
 | **Chunked cross-entropy loss** | Per-token-chunk lm_head with per-chunk backward; blocked norm+lm_head mode |
 | **Memory watchdog** | Host RSS monitoring with optional abort; GPU allocator telemetry |
+
+## REAP-Style MoE Pruning
+
+Stratum has an experimental REAP front half for Ornith/Qwen3.5-MoE. It is
+currently probe/observe/plan only: no checkpoint surgery is implemented yet.
+
+```bash
+scripts/run-unified.sh python scripts/reap_probe.py \
+    --hf-model deepreinforce-ai/Ornith-1.0-35B \
+    --out /workspace/out/ornith35b-probe
+
+scripts/run-unified.sh python scripts/reap_observe.py \
+    --model ornith-1.0-35b \
+    --hf-model deepreinforce-ai/Ornith-1.0-35B \
+    --data /workspace/data/fable5_calib.labels.jsonl \
+    --tensor-split 10 32 \
+    --max-seq-len 8192 \
+    --batch-size 1 \
+    --num-samples 64 \
+    --router-topk-capture 16 \
+    --nf4-cache-dir /workspace/cache/nf4-frozen \
+    --out /workspace/out/ornith35b-reap-observe
+
+scripts/run-unified.sh python scripts/reap_plan.py \
+    --stats /workspace/out/ornith35b-reap-observe/reap_stats.json \
+    --hf-model deepreinforce-ai/Ornith-1.0-35B \
+    --target-total-b 27 \
+    --target-top-k 12 \
+    --strategy router_weighted_balanced \
+    --out /workspace/out/ornith35b-to-27b-a4b-plan.json
+```
+
+The observer records router telemetry plus REAP-style activation saliency with
+clipped/spike diagnostics. See `docs/reap-stratum-plan.md` for the current
+Ornith parameter accounting and surgery plan.
 
 ## How It Works
 
@@ -112,6 +148,7 @@ When CUDA peer access is available, boundary transfers go direct GPU→GPU. When
 | `stratum/model/registry.py` | Model architecture registry; `build_pipeline()` entry |
 | `stratum/model/lfm25.py` | LFM2.5-8B-A1B adapter |
 | `stratum/model/qwen35.py` | Qwen3.5 adapter |
+| `stratum/model/qwen35_moe.py` | Qwen3.5-MoE / Ornith adapter |
 | `stratum/model/llama.py` | Llama-family adapter |
 | `stratum/model/qwen3.py` | Qwen3 dense adapter |
 | `stratum/model/qwen3_moe.py` | Qwen3-MoE adapter |

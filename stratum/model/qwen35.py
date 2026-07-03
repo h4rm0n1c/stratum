@@ -32,7 +32,13 @@ from stratum.context import (
     save_for_recompute,
 )
 from stratum.qk_clip import flash_attention_with_qk_clip_stats, record_qk_clip_stats
-from stratum.moe import load_balancing_loss_func, patch_moe_block_for_router_logits, pop_router_logits
+from stratum.moe import (
+    load_balancing_loss_func,
+    patch_moe_block_for_reap_observation,
+    patch_moe_block_for_router_logits,
+    pop_reap_observations,
+    pop_router_logits,
+)
 
 
 def _compat_mask_call(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
@@ -274,6 +280,7 @@ class Qwen35ForCausalLMPrefix(nn.Module):
         dense_attention_masks: bool = False,
         memory_telemetry: bool = False,
         output_router_logits: bool = False,
+        output_reap_observations: bool = False,
     ):
         super().__init__()
         core = model.get_base_model() if hasattr(model, "get_base_model") else model
@@ -284,6 +291,7 @@ class Qwen35ForCausalLMPrefix(nn.Module):
         self.dense_attention_masks = dense_attention_masks
         self.memory_telemetry = memory_telemetry
         self.output_router_logits = output_router_logits
+        self.output_reap_observations = output_reap_observations
 
     def forward(self, input_ids=None, attention_mask=None, position_ids=None,
                 past_key_values=None, labels=None, **kwargs):
@@ -380,6 +388,8 @@ class Qwen35ForCausalLMPrefix(nn.Module):
         # Initialize the router_logits accumulator in kwargs for MoE adapters.
         if self.output_router_logits and "_router_logits" not in kwargs:
             kwargs["_router_logits"] = []
+        if self.output_reap_observations and "_reap_observations" not in kwargs:
+            kwargs["_reap_observations"] = []
 
         return (
             hidden_states, causal_mask_mapping, position_ids, position_embeddings,
@@ -407,6 +417,9 @@ class Qwen35ForCausalLMWrappedLayer(nn.Module):
         self.use_flash_attention = use_flash_attention
         self.memory_telemetry = memory_telemetry
         self.debug_finite = debug_finite
+        for sub in self.layer.modules():
+            if hasattr(sub, "gate") or hasattr(sub, "router"):
+                sub._stratum_layer_idx = idx
 
     def forward(self, input_data):
         hidden, causal_mask, pos_ids, pos_embeds, kwargs, labels, _lk = input_data
@@ -430,6 +443,7 @@ class Qwen35ForCausalLMWrappedLayer(nn.Module):
         layer_kwargs = dict(kwargs)
         layer_kwargs.pop("return_logits", None)
         layer_kwargs.pop("_router_logits", None)
+        layer_kwargs.pop("_reap_observations", None)
 
         def run_layer(hs):
             if doing_recompute():
@@ -491,6 +505,8 @@ class Qwen35ForCausalLMWrappedLayer(nn.Module):
                 hidden = hidden[0]
         if kwargs.get("_router_logits") is not None:
             kwargs["_router_logits"].extend(pop_router_logits(self.layer))
+        if kwargs.get("_reap_observations") is not None:
+            kwargs["_reap_observations"].extend(pop_reap_observations(self.layer))
         if self.debug_finite:
             assert_finite_tensor(f"layer_{self.idx}_output", hidden)
         return (hidden, causal_mask, pos_ids, pos_embeds, kwargs, labels, 0)
@@ -599,6 +615,7 @@ class Qwen35Arch(ModelArch):
             dense_attention_masks=kwargs.get("dense_attention_masks", False),
             memory_telemetry=kwargs.get("memory_telemetry", False),
             output_router_logits=kwargs.get("output_router_logits", False),
+            output_reap_observations=kwargs.get("output_reap_observations", False),
         )
 
     def build_wrapped_layer(self, layer, idx, **kwargs):
@@ -650,6 +667,16 @@ class Qwen35Arch(ModelArch):
             n_patched = patch_moe_block_for_router_logits(core)
             if n_patched > 0:
                 vwrite(f"MoE router logit capture: patched {n_patched} MoE blocks")
+        if kwargs.get("output_reap_observations", False):
+            n_patched = patch_moe_block_for_reap_observation(
+                core,
+                topk_capture=kwargs.get("reap_router_topk_capture"),
+                renormalize_router_weights=kwargs.get("reap_renormalize_router_weights", False),
+                token_chunk_size=kwargs.get("reap_token_chunk_size", 0),
+                norm_clip_multiplier=kwargs.get("reap_norm_clip_multiplier", 0.0),
+            )
+            if n_patched > 0:
+                vwrite(f"MoE REAP observation: patched {n_patched} MoE blocks")
         return super().build(hf_model, tensor_split, device_ids, **kwargs)
 
 

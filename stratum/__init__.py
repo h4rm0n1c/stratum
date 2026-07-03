@@ -76,6 +76,7 @@ def _register_builtin_architectures() -> None:
     for module_name in (
         "stratum.model.lfm25",
         "stratum.model.qwen35",
+        "stratum.model.qwen35_moe",
         "stratum.model.llama",
         "stratum.model.qwen3",
         "stratum.model.qwen3_moe",

@@ -154,6 +154,38 @@ def _install_fake_transformers():
     sys.modules["transformers.models.qwen3_moe.modeling_qwen3_moe"] = qwen3moe_mod
     setattr(models, "qwen3_moe", qwen3moe_pkg)
 
+    # transformers.models.qwen3_5_moe
+    qwen35moe_pkg = types.ModuleType("transformers.models.qwen3_5_moe")
+    qwen35moe_mod = types.ModuleType("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe")
+
+    class Qwen3_5MoeAttention(nn.Module):
+        def __init__(self, config=None, layer_idx=0):
+            super().__init__()
+            self.config = config
+            self.layer_idx = layer_idx
+            self.head_dim = getattr(config, "head_dim", 8) if config else 8
+            self.num_heads = getattr(config, "num_attention_heads", 2) if config else 2
+            self.num_key_value_groups = 1
+            self.scaling = 1.0 / (self.head_dim ** 0.5)
+            self.attention_dropout = 0.0
+            hidden = getattr(config, "hidden_size", 16) if config else 16
+            self.q_proj = nn.Linear(hidden, self.num_heads * self.head_dim * 2, bias=False)
+            self.k_proj = nn.Linear(hidden, self.num_heads * self.head_dim, bias=False)
+            self.v_proj = nn.Linear(hidden, self.num_heads * self.head_dim, bias=False)
+            self.o_proj = nn.Linear(self.num_heads * self.head_dim, hidden, bias=False)
+            self.q_norm = nn.LayerNorm(self.head_dim)
+            self.k_norm = nn.LayerNorm(self.head_dim)
+
+    class Qwen3_5MoeSparseMoeBlock(Qwen3MoeSparseMoeBlock):
+        pass
+
+    qwen35moe_mod.Qwen3_5MoeAttention = Qwen3_5MoeAttention
+    qwen35moe_mod.Qwen3_5MoeSparseMoeBlock = Qwen3_5MoeSparseMoeBlock
+    qwen35moe_mod.apply_rotary_pos_emb = _apply_rotary_pos_emb
+    sys.modules["transformers.models.qwen3_5_moe"] = qwen35moe_pkg
+    sys.modules["transformers.models.qwen3_5_moe.modeling_qwen3_5_moe"] = qwen35moe_mod
+    setattr(models, "qwen3_5_moe", qwen35moe_pkg)
+
     # Also stub existing adapters' deps so importing stratum doesn't fail.
     for mod_path, cls_name in [
         ("transformers.models.lfm2_moe", "Lfm2MoeAttention"),
@@ -195,6 +227,13 @@ from stratum.model.qwen3_moe import (  # noqa: E402
     Qwen3MoeForCausalLMPrefix,
     Qwen3MoeForCausalLMWrappedLayer,
     Qwen3MoeForCausalLMPostfix,
+)
+from stratum.model.qwen35_moe import (  # noqa: E402
+    Qwen35MoeFlashAttention,
+    Qwen35MoeForCausalLMPrefix,
+    Qwen35MoeForCausalLMWrappedLayer,
+    Qwen35MoeForCausalLMPostfix,
+    Qwen35MoeArch,
 )
 
 
@@ -239,6 +278,22 @@ def _make_qwen3moe_config(hidden=16, heads=2, vocab=32, layers=2,
     )
 
 
+def _make_qwen35moe_config(hidden=16, heads=2, vocab=32, layers=2,
+                            num_experts=3, num_experts_per_tok=2):
+    cfg = _make_qwen3moe_config(
+        hidden=hidden,
+        heads=heads,
+        vocab=vocab,
+        layers=layers,
+        num_experts=num_experts,
+        num_experts_per_tok=num_experts_per_tok,
+    )
+    cfg.layer_types = ["linear_attention", "full_attention"][:layers]
+    if len(cfg.layer_types) < layers:
+        cfg.layer_types.extend(["linear_attention"] * (layers - len(cfg.layer_types)))
+    return cfg
+
+
 class _RotaryEmb(nn.Module):
     """Trivial rotary embedding stub returning (ones, zeros) for tests."""
 
@@ -274,6 +329,23 @@ class _CoreModel(nn.Module):
         self.lm_head = nn.Linear(hidden, vocab, bias=False)
 
 
+class _MultimodalCoreModel(nn.Module):
+    """Minimal Ornith-like wrapper with text stack under model.language_model."""
+
+    def __init__(self, config, num_layers):
+        super().__init__()
+        inner = _CoreModel(config, num_layers)
+
+        class _OuterModel(nn.Module):
+            def __init__(self, language_model):
+                super().__init__()
+                self.language_model = language_model
+
+        self.model = _OuterModel(inner.model)
+        self.config = types.SimpleNamespace(text_config=config, vocab_size=config.vocab_size)
+        self.lm_head = inner.lm_head
+
+
 def _make_fake_decoder_layer(config, attention_type="full_attention"):
     """Return a trivial decoder layer (identity on hidden_states)."""
     hidden = config.hidden_size
@@ -300,6 +372,8 @@ def _run_prefix_layer_postfix(prefix_cls, postfix_cls, prefix_kwargs, postfix_kw
     # Determine right wrapped-layer class from prefix class name.
     if "Llama" in prefix_cls.__name__:
         wrapped = LlamaForCausalLMWrappedLayer(layer, idx=0)
+    elif "Qwen35Moe" in prefix_cls.__name__:
+        wrapped = Qwen35MoeForCausalLMWrappedLayer(layer, idx=0)
     elif "Qwen3Moe" in prefix_cls.__name__:
         wrapped = Qwen3MoeForCausalLMWrappedLayer(layer, idx=0)
     else:
@@ -511,13 +585,79 @@ class Qwen3MoeAdapterTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Tests: Qwen3.5-MoE / Ornith adapter
+# ---------------------------------------------------------------------------
+
+class Qwen35MoeAdapterTests(unittest.TestCase):
+    def test_forward_produces_finite_loss(self):
+        torch.manual_seed(42)
+        config = _make_qwen35moe_config(hidden=16, heads=2, vocab=32, layers=2)
+        result = _run_prefix_layer_postfix(
+            Qwen35MoeForCausalLMPrefix, Qwen35MoeForCausalLMPostfix,
+            {"output_router_logits": False}, {"router_aux_loss_coef": 0.0},
+            config,
+        )
+        self.assertIsNotNone(result.loss)
+        self.assertTrue(torch.isfinite(result.loss))
+
+    def test_postfix_is_qwen35moe_class(self):
+        config = _make_qwen35moe_config()
+        core = _MultimodalCoreModel(config, 2)
+        postfix = Qwen35MoeForCausalLMPostfix(core)
+        self.assertIsInstance(postfix, Qwen35MoeForCausalLMPostfix)
+
+    def test_prefix_is_qwen35moe_class(self):
+        config = _make_qwen35moe_config()
+        core = _MultimodalCoreModel(config, 2)
+        prefix = Qwen35MoeForCausalLMPrefix(core)
+        self.assertIsInstance(prefix, Qwen35MoeForCausalLMPrefix)
+
+    def test_prefix_output_has_qwen35_mask_mapping(self):
+        torch.manual_seed(7)
+        config = _make_qwen35moe_config(hidden=16, heads=2, vocab=8, layers=2)
+        core = _MultimodalCoreModel(config, 2)
+        prefix = Qwen35MoeForCausalLMPrefix(core)
+        input_ids = torch.randint(0, config.vocab_size, (1, 4))
+        out = prefix(input_ids=input_ids, labels=None)
+        _hidden, causal_mask_mapping, _pos_ids, _pos_embeds, _kwargs, _labels, _lk = out
+        self.assertIsInstance(causal_mask_mapping, dict)
+        self.assertIn("full_attention", causal_mask_mapping)
+        self.assertIn("linear_attention", causal_mask_mapping)
+
+    def test_router_logits_accumulate_with_output_router_logits(self):
+        torch.manual_seed(0)
+        config = _make_qwen35moe_config(hidden=16, heads=2, vocab=8, layers=1)
+        core = _MultimodalCoreModel(config, 1)
+        prefix = Qwen35MoeForCausalLMPrefix(core, output_router_logits=True)
+        input_ids = torch.randint(0, config.vocab_size, (1, 4))
+        out = prefix(input_ids=input_ids, labels=None)
+        _hidden, _mask, _pos_ids, _pos_embeds, kwargs, _labels, _lk = out
+        self.assertIn("_router_logits", kwargs)
+        self.assertIsInstance(kwargs["_router_logits"], list)
+
+    def test_postfix_reads_text_config_num_experts(self):
+        config = _make_qwen35moe_config(num_experts=7, num_experts_per_tok=3)
+        core = _MultimodalCoreModel(config, 1)
+        postfix = Qwen35MoeForCausalLMPostfix(core)
+        self.assertEqual(postfix.num_experts, 7)
+        self.assertEqual(postfix.num_experts_per_tok, 3)
+
+    def test_arch_uses_language_model_layers(self):
+        config = _make_qwen35moe_config(layers=2)
+        core = _MultimodalCoreModel(config, 2)
+        arch = Qwen35MoeArch()
+        self.assertIs(arch.get_config(core), config)
+        self.assertEqual(len(arch.get_layers(core)), 2)
+
+
+# ---------------------------------------------------------------------------
 # Adapter registration check
 # ---------------------------------------------------------------------------
 
 class RegistrationTests(unittest.TestCase):
     def test_all_three_adapters_are_registered(self):
         from stratum.model.registry import _registry
-        for name in ("llama", "qwen3", "qwen3-moe"):
+        for name in ("llama", "qwen3", "qwen3-moe", "qwen3.5-moe", "ornith-1.0-35b"):
             self.assertIn(name, _registry, f"'{name}' not found in registry")
 
 

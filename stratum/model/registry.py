@@ -41,6 +41,9 @@ class ModelArch:
     def get_num_layers(self, config: Any) -> int:
         raise NotImplementedError
 
+    def get_layers(self, model: nn.Module) -> list[nn.Module]:
+        return list(model.model.layers)
+
     def build(
         self,
         hf_model: nn.Module,
@@ -91,7 +94,7 @@ class ModelArch:
         )
 
         # Build wrapped layers
-        raw_layers = list(core.model.layers)
+        raw_layers = self.get_layers(core)
         wrapped = [
             self.build_wrapped_layer(
                 layer,
@@ -130,9 +133,13 @@ class ModelArch:
                     stages.append(DeviceStage(group, device_id=dev))
 
         # Build postfix (stays on CPU).
-        postfix = self.build_postfix(
-            core, router_aux_loss_coef=_moe_coef, **kwargs,
-        )
+        postfix_override = kwargs.pop("postfix_override", None)
+        if postfix_override is not None:
+            postfix = postfix_override
+        else:
+            postfix = self.build_postfix(
+                core, router_aux_loss_coef=_moe_coef, **kwargs,
+            )
 
         pipeline = StratumPipeline(
             prefix,
@@ -288,6 +295,13 @@ def build_pipeline(
     dense_attention_masks: bool = False,
     output_router_logits: bool = False,
     router_aux_loss_coef: float = 0.0,
+    output_reap_observations: bool = False,
+    reap_router_topk_capture: int | None = None,
+    reap_renormalize_router_weights: bool = False,
+    reap_token_chunk_size: int = 0,
+    reap_norm_clip_multiplier: float = 0.0,
+    postfix_override: Optional[nn.Module] = None,
+    verbose: bool = True,
 ) -> StratumPipeline:
     """Build a StratumPipeline for a registered model architecture."""
     if model_name not in _registry:
@@ -302,6 +316,12 @@ def build_pipeline(
         nf4_scope=nf4_scope, nf4_min_numel=nf4_min_numel,
         output_router_logits=output_router_logits,
         router_aux_loss_coef=router_aux_loss_coef,
+        output_reap_observations=output_reap_observations,
+        reap_router_topk_capture=reap_router_topk_capture,
+        reap_renormalize_router_weights=reap_renormalize_router_weights,
+        reap_token_chunk_size=reap_token_chunk_size,
+        reap_norm_clip_multiplier=reap_norm_clip_multiplier,
+        postfix_override=postfix_override,
         checkpoint_decoder_layer=checkpoint_decoder_layer,
         loss_token_chunk_size=loss_token_chunk_size,
         postfix_loss_token_chunk_size=postfix_loss_token_chunk_size,
@@ -320,4 +340,5 @@ def build_pipeline(
         flash_window_left=flash_window_left,
         flash_window_right=flash_window_right,
         dense_attention_masks=dense_attention_masks,
+        verbose=verbose,
     )

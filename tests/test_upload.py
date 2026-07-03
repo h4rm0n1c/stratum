@@ -23,6 +23,7 @@ from stratum.upload import (
     prepare_nf4,
     restore_module_buffers,
     snapshot_module_buffers,
+    _try_load_fused_experts_sharded,
 )
 
 
@@ -459,6 +460,63 @@ class PrepareNF4Tests(unittest.TestCase):
 
         expected_bytes = 4 * 16 * 8 * 2  # numel * sizeof(float16)
         self.assertEqual(stats.source_bytes, expected_bytes)
+
+    def test_load_qwen_style_fused_experts_from_sharded_index(self):
+        try:
+            from safetensors.torch import save_file
+        except ModuleNotFoundError:
+            self.skipTest("safetensors is not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            shard_name = "model-00001-of-00001.safetensors"
+            tensors = {}
+            weight_map = {}
+            for expert_idx in range(2):
+                for proj_name, fill in (
+                    ("gate_proj", 10 + expert_idx),
+                    ("up_proj", 20 + expert_idx),
+                    ("down_proj", 30 + expert_idx),
+                ):
+                    key = (
+                        "model.language_model.layers.0.mlp.experts."
+                        f"{expert_idx}.{proj_name}.weight"
+                    )
+                    tensors[key] = torch.full((2, 3), fill, dtype=torch.float16)
+                    weight_map[key] = shard_name
+            save_file(tensors, base / shard_name)
+
+            param = nn.Parameter(
+                torch.empty(2, 4, 3, dtype=torch.float16),
+                requires_grad=False,
+            )
+
+            def ckpt_keys(_name):
+                return ["model.language_model.layers.0.mlp.experts.gate_up_proj"]
+
+            fused = _try_load_fused_experts_sharded(
+                base,
+                weight_map,
+                "layer.mlp.experts.gate_up_proj",
+                param,
+                ckpt_keys,
+            )
+
+        self.assertIsNotNone(fused)
+        assert fused is not None
+        self.assertEqual(tuple(fused.shape), (2, 4, 3))
+        self.assertTrue(
+            torch.equal(fused[0, :2], torch.full((2, 3), 10, dtype=torch.float16))
+        )
+        self.assertTrue(
+            torch.equal(fused[0, 2:], torch.full((2, 3), 20, dtype=torch.float16))
+        )
+        self.assertTrue(
+            torch.equal(fused[1, :2], torch.full((2, 3), 11, dtype=torch.float16))
+        )
+        self.assertTrue(
+            torch.equal(fused[1, 2:], torch.full((2, 3), 21, dtype=torch.float16))
+        )
 
 
 class BufferSnapshotRestoreTests(unittest.TestCase):
