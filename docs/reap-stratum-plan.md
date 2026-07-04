@@ -107,7 +107,11 @@ This is not a learned policy, clustering pass, or model edit. It is an auditable
 
 Before real surgery, add:
 
-- profile-separated observation runs;
+- the Magpie frontier calibration dataset described in
+  `docs/magpie-frontier-calibration-plan.md` (V2: pi-squared dropped,
+  PotatoHD/conda-forge dropped, penfever + SWE-Next + ThoughtWorks added,
+  balanced 24/17/11/11/15/15/8% split);
+- source-aware observation metadata for Magpie rows;
 - ablation/KL/loss validation for candidate plans;
 - dry-run tensor surgery manifest;
 - real BF16 surgery only after dry-run validates.

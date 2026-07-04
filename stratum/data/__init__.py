@@ -16,8 +16,12 @@ from .fable5 import (
     write_json,
     write_jsonl,
 )
+from .magpie import MAGPIE_COUNTS, MAGPIE_NAME, MAGPIE_TARGET_EXAMPLES
 
 __all__ = [
+    "MAGPIE_COUNTS",
+    "MAGPIE_NAME",
+    "MAGPIE_TARGET_EXAMPLES",
     "DEFAULT_48K_DATASETS",
     "DEFAULT_CLAUDE_PROJECTS",
     "DEFAULT_QZ_SOURCES",

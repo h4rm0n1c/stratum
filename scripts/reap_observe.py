@@ -8,6 +8,7 @@ import itertools
 import json
 import re
 import sys
+import time
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -40,6 +41,9 @@ def init_empty_weights_context():
 class PretokJsonlDataset(torch.utils.data.Dataset):
     def __init__(self, path: str, max_seq_len: int, num_samples: int):
         self.rows = []
+        self.counts_by_source: dict[str, int] = {}
+        self.counts_by_bucket: dict[str, int] = {}
+        self.skipped_too_long = 0
         with open(path, "r", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -47,7 +51,12 @@ class PretokJsonlDataset(torch.utils.data.Dataset):
                 row = json.loads(line)
                 n = len(row["input_ids"])
                 if max_seq_len and n > max_seq_len:
+                    self.skipped_too_long += 1
                     continue
+                source = str(row.get("source") or row.get("magpie", {}).get("source") or "unknown")
+                bucket = str(row.get("bucket") or row.get("magpie", {}).get("bucket") or "unknown")
+                self.counts_by_source[source] = self.counts_by_source.get(source, 0) + 1
+                self.counts_by_bucket[bucket] = self.counts_by_bucket.get(bucket, 0) + 1
                 self.rows.append({
                     "input_ids": row["input_ids"],
                     "attention_mask": row.get("attention_mask", [1] * n),
@@ -103,6 +112,7 @@ def main() -> None:
     ap.add_argument("--model", default="ornith-1.0-35b")
     ap.add_argument("--hf-model", required=True)
     ap.add_argument("--data", required=True)
+    ap.add_argument("--data-manifest", default=None, help="Optional calibration dataset manifest path to copy into output.")
     ap.add_argument("--tensor-split", type=float, nargs="+", default=None)
     ap.add_argument("--device-ids", type=int, nargs="+", default=None)
     ap.add_argument("--max-seq-len", type=int, default=8192)
@@ -241,12 +251,18 @@ def main() -> None:
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_one, num_workers=0)
 
     event({"event": "reap_observe_forward_start", "rows": len(ds)})
+    total_tokens = 0
+    loop_t0 = time.perf_counter()
+    batch_t0 = loop_t0
     with torch.inference_mode():
         for step, batch in enumerate(dl, start=1):
             input_ids = batch["input_ids"].cuda(input_device)
             attention_mask = batch["attention_mask"].cuda(input_device)
             with nullcontext():
                 pipeline(input_ids=input_ids, attention_mask=attention_mask, labels=None)
+            dt = time.perf_counter() - batch_t0
+            tokens = int(input_ids.numel())
+            total_tokens += tokens
             router_acc.update(
                 observe_postfix.last_router_logits,
                 sequences=int(input_ids.shape[0]),
@@ -256,12 +272,25 @@ def main() -> None:
                 observe_postfix.last_reap_observations,
                 sequences=0,
             )
+            tps = round(tokens / dt, 1) if dt > 0 else 0
             event({
                 "event": "reap_observe_batch",
                 "step": step,
                 "sequences": int(input_ids.shape[0]),
-                "tokens": int(input_ids.numel()),
+                "tokens": tokens,
+                "tokens_per_sec": tps,
+                "elapsed_sec": round(dt, 2),
             })
+            # Live TPS display on stderr (doesn't pollute JSONL stdout).
+            cum_sec = round(time.perf_counter() - loop_t0, 1)
+            cum_tps = round(total_tokens / cum_sec, 1) if cum_sec > 0 else 0
+            print(
+                f"step {step}  |  {tokens} tok  |  "
+                f"{tps} tok/s  |  avg {cum_tps} tok/s  |  "
+                f"{cum_sec}s elapsed",
+                file=sys.stderr, flush=True,
+            )
+            batch_t0 = time.perf_counter()
 
     # REAP observations arrive once per MoE layer, so the accumulator's raw
     # token counter is layer-visit count.  The top-level file metadata should
@@ -270,6 +299,7 @@ def main() -> None:
     reap_acc.observed_tokens = router_acc.observed_tokens
     router_path = write_router_stats(router_acc, out / "router_stats.json")
     reap_path = write_reap_stats(reap_acc, out / "reap_stats.json")
+    total_dt = time.perf_counter() - loop_t0
     manifest = {
         "event": "reap_observe_done",
         "model": args.model,
@@ -278,7 +308,14 @@ def main() -> None:
         "reap_stats": str(reap_path),
         "observed_sequences": router_acc.observed_sequences,
         "observed_tokens": router_acc.observed_tokens,
+        "elapsed_sec": round(total_dt, 2),
+        "tokens_per_sec": round(total_tokens / total_dt, 1) if total_dt > 0 else 0,
         "reap_norm_clip_multiplier": args.reap_norm_clip_multiplier,
+        "data": args.data,
+        "data_manifest": args.data_manifest,
+        "data_counts_by_source": ds.counts_by_source,
+        "data_counts_by_bucket": ds.counts_by_bucket,
+        "data_skipped_too_long": ds.skipped_too_long,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     event(manifest)

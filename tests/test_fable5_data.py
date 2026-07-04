@@ -57,6 +57,15 @@ class Fable5DataTest(unittest.TestCase):
                     "sessionId": "s1",
                 },
                 {
+                    "type": "assistant",
+                    "message": {
+                        "model": "<synthetic>",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "You've hit your session limit"}],
+                    },
+                    "sessionId": "s1",
+                },
+                {
                     "type": "user",
                     "message": {
                         "role": "user",
@@ -88,8 +97,11 @@ class Fable5DataTest(unittest.TestCase):
         self.assertEqual(segment.tool_results, 1)
         self.assertEqual(segment.thinking_blocks, 1)
         self.assertEqual(len(traces), 1)
-        self.assertEqual(traces[0]["events"][0]["line"], 3)
-        self.assertEqual(traces[0]["events"][-1]["line"], 5)
+        self.assertEqual(traces[0]["start_line"], 3)
+        self.assertEqual(traces[0]["context_start_line"], 1)
+        self.assertEqual(traces[0]["events"][0]["line"], 1)
+        self.assertEqual(traces[0]["events"][-1]["line"], 6)
+        self.assertNotIn("<synthetic>", json.dumps(traces[0]["events"]))
 
     def test_claude_scanner_ignores_last_prompt_anchor_without_user_turn(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -79,6 +79,14 @@ fi
 if [ -d "$data_dir" ]; then
   docker_args+=(-v "$data_dir:/workspace/data:ro")
 fi
+qz_fable="/home/harri/qz-fable"
+if [ -d "$qz_fable" ]; then
+  docker_args+=(-v "$qz_fable:/home/harri/qz-fable:ro")
+fi
+claude_projects="/home/harri/.claude/projects"
+if [ -d "$claude_projects" ]; then
+  docker_args+=(-v "$claude_projects:/home/harri/.claude/projects:ro")
+fi
 
 echo "image:     $image"
 echo "gpu:       $gpu"

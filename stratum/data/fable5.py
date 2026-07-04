@@ -194,6 +194,8 @@ class ClaudeTraceSegment:
     cwd: str | None
     git_branch: str | None
     anchor: str
+    context_start_line: int | None = None
+    context_end_line: int | None = None
     model_evidence: list[str] = field(default_factory=list)
     model_evidence_count: int = 0
     assistant_turns: int = 0
@@ -214,6 +216,9 @@ class ClaudeTraceSegment:
                 self.anchor,
             ]
         )
+        review_reason = "verified_voxtalk_fable5_anchor"
+        if self.anchor != VOXTALK_FABLE5_ANCHOR:
+            review_reason = "verified_claude_fable5_model_run"
         return {
             "id": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
             "source_family": "claude_local",
@@ -221,6 +226,8 @@ class ClaudeTraceSegment:
             "session_id": self.session_id,
             "start_line": self.start_line,
             "end_line": self.end_line,
+            "context_start_line": self.context_start_line or self.start_line,
+            "context_end_line": self.context_end_line or self.end_line,
             "start_timestamp": self.start_timestamp,
             "cwd": self.cwd,
             "git_branch": self.git_branch,
@@ -235,7 +242,7 @@ class ClaudeTraceSegment:
             "byte_estimate": self.byte_estimate,
             "calibration": {"seed_48k_overlap": None, "style_match": "pending"},
             "state": "candidate_high_confidence",
-            "review_reason": "verified_voxtalk_fable5_anchor",
+            "review_reason": review_reason,
         }
 
 
@@ -353,8 +360,16 @@ def assistant_content_stats(content: Any) -> tuple[int, int, list[str]]:
 class ClaudeTraceScanner:
     """Find Fable 5 Claude trace regions in local Claude JSONL logs."""
 
-    def __init__(self, anchor: str = VOXTALK_FABLE5_ANCHOR) -> None:
+    def __init__(
+        self,
+        anchor: str = VOXTALK_FABLE5_ANCHOR,
+        *,
+        context_before_rows: int = 64,
+        context_after_rows: int = 64,
+    ) -> None:
         self.anchor = anchor
+        self.context_before_rows = context_before_rows
+        self.context_after_rows = context_after_rows
 
     def scan_project_dirs(self, dirs: Iterable[Path]) -> list[ClaudeTraceSegment]:
         segments: list[ClaudeTraceSegment] = []
@@ -368,15 +383,20 @@ class ClaudeTraceScanner:
     def scan_file(self, path: Path) -> list[ClaudeTraceSegment]:
         rows = list(iter_jsonl(path))
         anchors = [idx for idx, (_, row, _) in enumerate(rows) if self._is_anchor_row(row)]
-        if not anchors:
-            return []
         segments: list[ClaudeTraceSegment] = []
+        if not anchors:
+            return self._scan_model_runs(path, rows)
         for pos, idx in enumerate(anchors):
             next_idx = anchors[pos + 1] if pos + 1 < len(anchors) else len(rows)
-            segment_rows = rows[max(0, idx - 3):next_idx]
-            segment = self._build_segment(path, rows[idx][0], segment_rows)
+            segment_rows = rows[max(0, idx - self.context_before_rows):next_idx]
+            segment = self._build_segment(path, rows[idx][0], segment_rows, anchor=self.anchor)
             if segment.model_evidence:
                 segments.append(segment)
+        existing_ranges = [(segment.start_line, segment.end_line) for segment in segments]
+        for segment in self._scan_model_runs(path, rows):
+            if any(segment.start_line >= start and segment.end_line <= end for start, end in existing_ranges):
+                continue
+            segments.append(segment)
         return segments
 
     def _is_anchor_row(self, row: dict[str, Any]) -> bool:
@@ -391,6 +411,8 @@ class ClaudeTraceScanner:
         path: Path,
         anchor_line: int,
         rows: list[tuple[int, dict[str, Any], str]],
+        *,
+        anchor: str,
     ) -> ClaudeTraceSegment:
         anchor_row = next(row for line_no, row, _ in rows if line_no == anchor_line)
         session_id = str(anchor_row.get("sessionId") or "")
@@ -404,6 +426,8 @@ class ClaudeTraceScanner:
         prompt_count = 0
         byte_estimate = 0
         end_line = anchor_line
+        context_start_line = rows[0][0] if rows else anchor_line
+        context_end_line = rows[-1][0] if rows else anchor_line
 
         for line_no, row, raw in rows:
             byte_estimate += len(raw.encode("utf-8", errors="replace"))
@@ -438,10 +462,12 @@ class ClaudeTraceScanner:
             session_id=session_id,
             start_line=anchor_line,
             end_line=end_line,
+            context_start_line=context_start_line,
+            context_end_line=context_end_line,
             start_timestamp=anchor_row.get("timestamp"),
             cwd=anchor_row.get("cwd"),
             git_branch=anchor_row.get("gitBranch"),
-            anchor=self.anchor,
+            anchor=anchor,
             model_evidence=sorted(set(model_evidence)),
             model_evidence_count=model_evidence_count,
             assistant_turns=assistant_turns,
@@ -452,6 +478,53 @@ class ClaudeTraceScanner:
             prompt_count=prompt_count,
             byte_estimate=byte_estimate,
         )
+
+    def _scan_model_runs(self, path: Path, rows: list[tuple[int, dict[str, Any], str]]) -> list[ClaudeTraceSegment]:
+        segments: list[ClaudeTraceSegment] = []
+        start_idx: int | None = None
+        last_fable_idx: int | None = None
+        session_id: str | None = None
+
+        def flush(end_idx: int) -> None:
+            nonlocal start_idx, last_fable_idx, session_id
+            if start_idx is None or last_fable_idx is None:
+                start_idx = None
+                last_fable_idx = None
+                session_id = None
+                return
+            window_start = max(0, start_idx - self.context_before_rows)
+            window_end = min(len(rows), end_idx + 1 + self.context_after_rows)
+            segment_rows = rows[window_start:window_end]
+            segment = self._build_segment(
+                path,
+                rows[start_idx][0],
+                segment_rows,
+                anchor="model_run:claude-fable-5",
+            )
+            if segment.model_evidence_count >= 8 and segment.assistant_turns >= 4:
+                segments.append(segment)
+            start_idx = None
+            last_fable_idx = None
+            session_id = None
+
+        for idx, (_, row, _) in enumerate(rows):
+            row_session = str(row.get("sessionId") or "")
+            model = json_get_path(row, ("message", "model"))
+            if model == "claude-fable-5":
+                if start_idx is None or (session_id is not None and row_session != session_id):
+                    if start_idx is not None:
+                        flush(idx - 1)
+                    start_idx = idx
+                    session_id = row_session
+                last_fable_idx = idx
+                continue
+            if start_idx is None:
+                continue
+            if row_session and session_id and row_session != session_id:
+                flush(idx - 1)
+                continue
+        flush(len(rows) - 1)
+        return segments
 
 
 def build_inventory(config: InventoryConfig) -> dict[str, Any]:
@@ -932,13 +1005,23 @@ def write_markdown_report(
 def sample_claude_segment(segment: ClaudeTraceSegment, max_lines: int = 80) -> list[dict[str, Any]]:
     path = Path(segment.source_file)
     rows = []
+    start_line = segment.context_start_line or segment.start_line
+    end_line = segment.context_end_line or segment.end_line
     for line_no, row, _ in iter_jsonl(path):
-        if line_no < segment.start_line:
+        if line_no < start_line:
             continue
-        if line_no > segment.end_line or len(rows) >= max_lines:
+        if line_no > end_line or len(rows) >= max_lines:
             break
+        if is_synthetic_claude_row(row):
+            continue
         rows.append({"line": line_no, "row": row})
     return rows
+
+
+def is_synthetic_claude_row(row: dict[str, Any]) -> bool:
+    """Return true for Claude Code client/harness events, not model outputs."""
+
+    return json_get_path(row, ("message", "model")) == "<synthetic>"
 
 
 def export_claude_segment(segment: ClaudeTraceSegment) -> dict[str, Any]:
@@ -946,11 +1029,15 @@ def export_claude_segment(segment: ClaudeTraceSegment) -> dict[str, Any]:
 
     path = Path(segment.source_file)
     events = []
+    start_line = segment.context_start_line or segment.start_line
+    end_line = segment.context_end_line or segment.end_line
     for line_no, row, _ in iter_jsonl(path):
-        if line_no < segment.start_line:
+        if line_no < start_line:
             continue
-        if line_no > segment.end_line:
+        if line_no > end_line:
             break
+        if is_synthetic_claude_row(row):
+            continue
         events.append({"line": line_no, "row": row})
     return {
         "id": segment.to_manifest_row()["id"],
@@ -959,6 +1046,8 @@ def export_claude_segment(segment: ClaudeTraceSegment) -> dict[str, Any]:
         "session_id": segment.session_id,
         "start_line": segment.start_line,
         "end_line": segment.end_line,
+        "context_start_line": start_line,
+        "context_end_line": end_line,
         "start_timestamp": segment.start_timestamp,
         "cwd": segment.cwd,
         "git_branch": segment.git_branch,
