@@ -16,6 +16,7 @@ from stratum.data.magpie import (
     normalize_tools,
     normalize_messages,
     render_raw_fable_pool_row,
+    should_skip_hf_row,
     split_tokenized_row,
     summarize_labels_file,
     tokenize_magpie_example,
@@ -599,6 +600,34 @@ def test_normalize_messages_converts_claude_content_tool_items():
         },
         {"role": "tool", "content": "ok", "tool_call_id": "toolu_3"},
     ]
+
+
+def test_should_skip_failed_single_assistant_penfever_rows():
+    source = MagpieSource(
+        name="workplace",
+        bucket="long_context_reasoning",
+        kind="hf_dataset",
+        path="penfever/nemotron-gym-agent-workplace-v2-qwen3.5-122b-131k-opencode-traces",
+    )
+
+    assert should_skip_hf_row(
+        source,
+        {"result": "0.0", "conversations": [{"role": "assistant", "content": "<think>failed</think>"}]},
+    )
+    assert not should_skip_hf_row(
+        source,
+        {"result": "1.0", "conversations": [{"role": "assistant", "content": "passed"}]},
+    )
+    assert not should_skip_hf_row(
+        source,
+        {
+            "result": "0.0",
+            "conversations": [
+                {"role": "assistant", "content": "first"},
+                {"role": "user", "content": "observation"},
+            ],
+        },
+    )
 
 
 def test_tokenize_magpie_example_drops_rejected_tool_schema_but_keeps_messages():

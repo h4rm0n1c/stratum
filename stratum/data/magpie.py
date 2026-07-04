@@ -2484,6 +2484,9 @@ def build_hf_source_rows(
         if not isinstance(row, dict):
             skipped_rows += 1
             continue
+        if should_skip_hf_row(source, row):
+            skipped_rows += 1
+            continue
         example = extract_magpie_example(row, source.text_field)
         original_id = str(row.get("id") or row.get("uuid") or row.get("row_id") or row_idx)
         norm = tokenize_magpie_example(
@@ -2515,6 +2518,20 @@ def build_hf_source_rows(
         "target_rows": target,
         "max_scan_rows": scan_limit,
     }
+
+
+def should_skip_hf_row(source: MagpieSource, row: dict[str, Any]) -> bool:
+    if not source.path.startswith("penfever/nemotron-gym-agent-"):
+        return False
+    if str(row.get("result") or "").strip() != "0.0":
+        return False
+    conversations = row.get("conversations")
+    if not isinstance(conversations, list) or len(conversations) != 1:
+        return False
+    message = conversations[0]
+    if not isinstance(message, dict):
+        return False
+    return str(message.get("role") or "").strip().lower() == "assistant"
 
 
 def summarize_labels_file(path: Path, *, limit: int | None = None) -> dict[str, Any]:
