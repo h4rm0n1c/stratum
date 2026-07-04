@@ -458,6 +458,8 @@ def normalize_messages(messages: Any) -> list[dict[str, Any]]:
             role = "user" if not normalized else "assistant"
         if "content" in message:
             raw_content = message.get("content")
+        elif "parts" in message:
+            raw_content = message.get("parts")
         elif "value" in message:
             raw_content = message.get("value")
         else:
@@ -465,7 +467,13 @@ def normalize_messages(messages: Any) -> list[dict[str, Any]]:
         content = _content_to_text(raw_content)
         out: dict[str, Any] = {"role": role, "content": content}
         tool_calls = message.get("tool_calls")
+        if tool_calls is None:
+            tool_calls = message.get("tool_calls_json")
         if isinstance(tool_calls, list):
+            normalized_tool_calls = normalize_tool_calls(tool_calls)
+            if normalized_tool_calls:
+                out["tool_calls"] = normalized_tool_calls
+        elif isinstance(tool_calls, str):
             normalized_tool_calls = normalize_tool_calls(tool_calls)
             if normalized_tool_calls:
                 out["tool_calls"] = normalized_tool_calls
@@ -611,6 +619,11 @@ def normalize_tools(tools: Any) -> list[dict[str, Any]]:
         return []
     normalized: list[dict[str, Any]] = []
     for tool in tools:
+        if isinstance(tool, str):
+            parsed = _maybe_json_mapping(tool)
+            if parsed is None:
+                continue
+            tool = parsed
         norm = normalize_tool_schema(tool)
         if norm is not None:
             normalized.append(norm)
@@ -1183,6 +1196,17 @@ def extract_magpie_example(row: dict[str, Any], text_field: str | None = None) -
     tools = normalize_tools(row.get("tools") or row.get("functions") or row.get("available_tools"))
     if messages:
         return MagpieExample(messages=messages, tools=tools or None, processor="messages", metadata={"message_count": len(messages), "tool_count": len(tools)})
+
+    messages_json = row.get("messages_json")
+    if isinstance(messages_json, str):
+        json_messages = normalize_messages(messages_json)
+        if json_messages:
+            return MagpieExample(
+                messages=json_messages,
+                tools=tools or None,
+                processor="messages_json",
+                metadata={"message_count": len(json_messages), "tool_count": len(tools)},
+            )
 
     trajectory = row.get("trajectory")
     if isinstance(trajectory, list):

@@ -386,6 +386,25 @@ def test_extract_magpie_example_normalizes_exgentic_otel_spans():
     ]
 
 
+def test_extract_magpie_example_normalizes_exgentic_otel_parts():
+    example = extract_magpie_example(
+        {
+            "spans": [
+                {
+                    "attributes": {
+                        "gen_ai.input.messages": json.dumps(
+                            [{"role": "user", "parts": [{"type": "text", "content": "inspect benchmark"}]}]
+                        )
+                    }
+                }
+            ]
+        }
+    )
+
+    assert example.processor == "exgentic_otel"
+    assert example.messages == [{"role": "user", "content": "inspect benchmark"}]
+
+
 def test_extract_magpie_example_normalizes_nested_exgentic_otel_attrs():
     example = extract_magpie_example(
         {
@@ -406,6 +425,41 @@ def test_extract_magpie_example_normalizes_nested_exgentic_otel_attrs():
     assert example.messages == [
         {"role": "user", "content": "inspect"},
         {"role": "assistant", "content": "done"},
+    ]
+
+
+def test_extract_magpie_example_normalizes_messages_json_rows():
+    example = extract_magpie_example(
+        {
+            "messages_json": json.dumps(
+                [
+                    {"role": "user", "content": "fix issue"},
+                    {
+                        "role": "assistant",
+                        "content": "reading",
+                        "tool_calls_json": json.dumps(
+                            [{"name": "Read", "arguments": {"file_path": "src/app.py"}}]
+                        ),
+                    },
+                ]
+            )
+        }
+    )
+
+    assert example.processor == "messages_json"
+    assert example.messages == [
+        {"role": "user", "content": "fix issue"},
+        {
+            "role": "assistant",
+            "content": "reading",
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "Read", "arguments": '{"file_path": "src/app.py"}'},
+                }
+            ],
+        },
     ]
 
 
@@ -457,6 +511,34 @@ def test_normalize_tools_repairs_common_schema_variants():
                 },
             },
         },
+    ]
+
+
+def test_normalize_tools_parses_json_string_items():
+    tools = normalize_tools(
+        [
+            json.dumps(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "Bash",
+                        "description": "run shell",
+                        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                    },
+                }
+            )
+        ]
+    )
+
+    assert tools == [
+        {
+            "type": "function",
+            "function": {
+                "name": "Bash",
+                "description": "run shell",
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+            },
+        }
     ]
 
 
