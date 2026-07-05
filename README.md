@@ -102,7 +102,9 @@ scripts/run-unified.sh python scripts/reap_plan.py \
 
 The observer records router telemetry plus REAP-style activation saliency with
 clipped/spike diagnostics. See `docs/reap-stratum-plan.md` for the current
-Ornith parameter accounting and surgery plan.
+Ornith parameter accounting and surgery plan. Magpie observer labels and
+llama.cpp imatrix calibration text are separate artifacts; see
+`docs/imatrix-calibration-corpus.md` for the imatrix corpus notes.
 
 ## How It Works
 

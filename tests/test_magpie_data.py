@@ -230,7 +230,7 @@ def test_build_local_source_rows_from_voxtalk_segment_scan(tmp_path: Path):
     assert meta["chunk"]["events"] > 0
 
 
-def test_default_sources_use_raw_pool_and_voxtalk_only_for_local_fable_defaults():
+def test_default_sources_use_raw_pool_voxtalk_and_scsi_for_local_fable_defaults():
     names = {source.name for source in DEFAULT_SOURCES}
     counts = {}
     for source in DEFAULT_SOURCES:
@@ -239,6 +239,7 @@ def test_default_sources_use_raw_pool_and_voxtalk_only_for_local_fable_defaults(
     assert counts == MAGPIE_COUNTS
     assert "local_raw_fable5_pool" in names
     assert "local_voxtalk_fable5_segments" in names
+    assert "local_scsi_fable5_segments" in names
     assert "local_victor_worldcup_fable5" not in names
     assert "local_ayoubchlin_fable5_extra" not in names
     assert "curated_fable5_48k_quality_seed" not in names

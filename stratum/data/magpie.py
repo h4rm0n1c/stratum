@@ -25,6 +25,10 @@ MAGPIE_COUNTS = {
     "local_high_quality": 3686,
     "curated_fable5": 1968,
 }
+CURATED_FABLE5_COUNTS = {
+    "local_voxtalk_fable5_segments": 984,
+    "local_scsi_fable5_segments": 984,
+}
 
 RAW_FABLE_POOL_SOURCES = frozenset({"kelexine", "glint_cot", "glint_raw", "raw_uuid", "747"})
 RAW_FABLE_POOL_SOURCE_RANK = {
@@ -253,11 +257,23 @@ DEFAULT_SOURCES = [
         bucket="curated_fable5",
         kind="local_claude_segment_scan",
         path="/home/harri/.claude/projects/-home-harri-voxtalk",
-        count=MAGPIE_COUNTS["curated_fable5"],
+        count=CURATED_FABLE5_COUNTS["local_voxtalk_fable5_segments"],
         notes=(
             "Verified local Voxtalk Fable 5 traces found with ClaudeTraceScanner. "
             "Includes surrounding context rows, filters <synthetic>, and preserves "
             "tool-call/model-evidence metadata."
+        ),
+    ),
+    MagpieSource(
+        name="local_scsi_fable5_segments",
+        bucket="curated_fable5",
+        kind="local_claude_segment_scan",
+        path="/home/harri/.claude/projects/-home-harri-scsi-experimenter-software",
+        count=CURATED_FABLE5_COUNTS["local_scsi_fable5_segments"],
+        notes=(
+            "Verified local SCSI Experimenter Fable 5 traces found with ClaudeTraceScanner. "
+            "Long reverse-engineering/software traces with Bash, Read, Edit, and Write "
+            "tool use; includes surrounding context rows and line-range metadata."
         ),
     ),
 ]

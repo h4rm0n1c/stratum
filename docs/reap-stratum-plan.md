@@ -111,6 +111,8 @@ Before real surgery, add:
   `docs/magpie-frontier-calibration-plan.md` (V2: pi-squared dropped,
   PotatoHD/conda-forge dropped, penfever + SWE-Next + ThoughtWorks added,
   balanced 24/17/11/11/15/15/8% split);
+- a separate plain-text imatrix corpus/export path described in
+  `docs/imatrix-calibration-corpus.md`;
 - source-aware observation metadata for Magpie rows;
 - ablation/KL/loss validation for candidate plans;
 - dry-run tensor surgery manifest;

@@ -4,6 +4,10 @@ Magpie is the reproducible calibration dataset for Ornith REAP observe/plan
 runs. It is not a healing or instruction-tuning dataset. Its job is to expose
 the model to the behaviors whose experts we do not want to prune.
 
+Magpie is also not the llama.cpp imatrix corpus. Imatrix should be exported as
+plain deployment-shaped text with a broader language-model calibration mix; see
+`docs/imatrix-calibration-corpus.md`.
+
 The baseline is the Cerebras REAP calibration recipe:
 
 ```text
@@ -64,6 +68,58 @@ Concrete V2 counts:
 ```
 
 The non-round counts sum to 23,769. V2 drops PotatoHD and conda-forge (weakest SWE sources), reduces the agentic SWE share from 37% to 24% for better balance, and distributes the freed budget across reasoning anchor, local fable5, curated Fable 5, long-context, and tool/FC buckets. MoT retained as the best available broad reasoning dataset; no 2026 frontier replacement with comparable adoption exists.
+
+## Typical Observation Composition and Provenance
+
+Observation datasets are not imatrix corpora. They should stay structured,
+source-aware, and behavior-targeted because their purpose is to decide which
+MoE experts Stratum should preserve during REAP planning.
+
+A useful frontier-style observation dataset should include:
+
+- agentic software trajectories: multi-turn repo work with file reads, edits,
+  test runs, command output, failures, retries, and final patches;
+- benchmark agent traces: AppWorld/SWE-bench/BrowseComp/tau-style traces that
+  exercise planning, browsing, state tracking, and task completion;
+- long-context workplace traces: calendar, email, document, repository, or
+  workspace tasks where relevant evidence appears far from the final answer;
+- tool/function-calling traces: tool schemas, assistant tool calls, tool
+  outputs, recoverable errors, retries, and state transitions;
+- structured reasoning anchors: code/math/science reasoning examples that keep
+  router coverage from collapsing into only agent-tool behavior;
+- local high-quality traces: successful Stratum/Fable/Claude/ChatGPT/opencode
+  sessions with complete enough context and clear provenance;
+- curated frontier slices: small, high-signal examples from the strongest local
+  or public frontier-style traces, used to bias expert preservation without
+  making the calibration set single-model or single-domain.
+
+The provenance should be explicit per row. For remote data, record dataset id,
+config, split, source revision, license metadata, original row id, and any
+model/provider tags exposed by the source. For local traces, record stable path,
+content hash, adapter, model evidence, trace/session id, and filtering reason.
+
+The public observation sources seen so far fall into these rough families:
+
+- real or donated coding-agent sessions, such as SWE-chat, Trace Commons,
+  conda-forge maintenance traces, and local raw Fable/Claude traces;
+- benchmark-generated SWE trajectories, such as Open-SWE, SWE-smith,
+  SWE-Next, MEnvData, Nemotron OpenCode, and PotatoHD;
+- OpenTelemetry or observability traces, such as Exgentic agent traces;
+- harness-generated tool/reasoning traces, such as Hermes agent reasoning;
+- long-context synthetic/agent workplace traces, such as the penfever
+  Qwen3.5/MiniMax workplace and calendar datasets;
+- broad reasoning anchors, especially Mixture-of-Thoughts code/math/science.
+
+Frontier equivalence is strongest when rows preserve the interaction shape:
+messages, tool calls, tool results, command output, file context, and failure
+recovery. Static instruction/completion rows can still be useful as anchors,
+but they should not dominate the observation mix because they do not stress the
+same experts as real agent runs.
+
+Do not flatten observation rows into plain text at this stage. Flattening is an
+imatrix export concern. The observer build should preserve enough structure to
+audit which source family caused expert preservation, identify bad rows, and
+rerender the same examples later for imatrix or evaluation.
 
 ## Source Lineup
 
@@ -243,14 +299,17 @@ much more Fable-heavy data later.
 Default curated Fable 5 source:
 
 ```text
-1228 local_voxtalk_fable5_segments
+ 984 local_voxtalk_fable5_segments
      verified Fable 5 Voxtalk segments exported through ClaudeTraceScanner
+ 984 local_scsi_fable5_segments
+     verified Fable 5 SCSI Experimenter segments exported through ClaudeTraceScanner
 ```
 
-Voxtalk uses the scanner-backed adapter, not the generic raw-session reader.
-It requires `claude-fable-5` model evidence, includes surrounding context rows,
-preserves tool calls/results and line-range metadata, and filters rows where
-`message.model == "<synthetic>"`.
+Voxtalk and SCSI use the scanner-backed adapter, not the generic raw-session
+reader. They require `claude-fable-5` model evidence, include surrounding
+context rows, preserve tool calls/results and line-range metadata, and filter
+rows where `message.model == "<synthetic>"`. The SCSI source adds dense
+reverse-engineering/software traces with Bash, Read, Edit, and Write tool use.
 
 Do not add arbitrary small local sessions just because they look clean. For the
 Fable-derived slice, the old 48k work identifies the trusted feeder lineage:

@@ -1,0 +1,45 @@
+{
+  "name": "magpie-imatrix-v1",
+  "created_at": "2026-07-05",
+  "output_file": "magpie-imatrix-v1.txt",
+  "output_sha256": "a895b0aa6f6a03830bb2419910be0a854b3977fff2265fe06c170c4685d5784a",
+  "output_bytes": 490494,
+  "output_lines": 6473,
+  "base": {
+    "name": "Novaciano Train-With-Erotiquant3 calibration_data_v5_rc.txt",
+    "url": "https://huggingface.co/spaces/Novaciano/Train-With-Erotiquant3/raw/1ed03c8d5eb4f359942ee3a8c209a68bcee5cdb4/calibration_data_v5_rc.txt",
+    "sha256": "2a0118c633250aad448cfc2d103e10a731af6974dab1738ca19261fce3587b80",
+    "bytes": 437065,
+    "lines": 4801,
+    "note": "Exact prefix of ubergarm imatrix calibration corpus v02."
+  },
+  "appendix": {
+    "name": "h4rm0n1c/macvox68 rare-domain slice",
+    "repo": "https://github.com/h4rm0n1c/macvox68",
+    "commit": "bf999215bc970fc36388f278a24dcb81429578db",
+    "selected_files": [
+      "macvox68_icon.r",
+      "legacy/dialog.r",
+      "vox_parser.c",
+      "docs/speech_manager_trap_notes.md",
+      "docs/rez_gotchas.md"
+    ],
+    "selected_source_bytes": 52890,
+    "appendix_with_boundaries_bytes": 53429,
+    "appendix_ratio_of_base": 0.1222,
+    "selection_reason": "Classic Mac OS / 68k-era Rez resources, Speech Manager notes, and .vox parser logic are rare token regimes absent from the checked public imatrix prefix."
+  },
+  "format": {
+    "type": "plain_text",
+    "sample_separator": "===========",
+    "appendix_headers": [
+      "SOURCE",
+      "PATH"
+    ],
+    "excluded": [
+      "PNG assets",
+      "PDF assets",
+      "generated icon helper scripts"
+    ]
+  }
+}
