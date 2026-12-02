@@ -649,7 +649,23 @@ class LFM25ForCausalLMPostfix(nn.Module):
         self.torch_compile_loss = torch_compile_loss
         self.router_aux_loss_coef = router_aux_loss_coef
         core = model.get_base_model() if hasattr(model, "get_base_model") else model
-        self.norm = getattr(core.model, "output_norm", None) or getattr(core.model, "norm", None)
+        # HF Lfm2Moe applies its final RMSNorm as ``model.embedding_norm``
+        # after the decoder layers (despite the name). Older GGUF-style names
+        # are kept as fallbacks. The module is registered under its HF
+        # attribute name so checkpoint-key mapping (streamed NF4 build) finds
+        # ``model.<name>.weight``. A missing final norm is fatal: without it the
+        # logits are near-uniform (loss ~= ln(vocab)).
+        self._final_norm_name = next(
+            (name for name in ("embedding_norm", "output_norm", "norm")
+             if getattr(core.model, name, None) is not None),
+            None,
+        )
+        if self._final_norm_name is None:
+            raise AttributeError(
+                "LFM2.5 postfix could not find the final norm "
+                "(model.embedding_norm / output_norm / norm)"
+            )
+        setattr(self, self._final_norm_name, getattr(core.model, self._final_norm_name))
         self.vocab_size = getattr(core.config, "vocab_size", None)
         if self.vocab_size is None and hasattr(core.config, "text_config"):
             self.vocab_size = core.config.text_config.vocab_size
@@ -657,6 +673,10 @@ class LFM25ForCausalLMPostfix(nn.Module):
         # Read MoE config (conservative defaults if keys missing)
         self.num_experts = getattr(core.config, "num_experts", 8)
         self.num_experts_per_tok = getattr(core.config, "num_experts_per_tok", 2)
+
+    @property
+    def norm(self) -> nn.Module:
+        return getattr(self, self._final_norm_name)
 
     def forward(self, input_data):
         (
