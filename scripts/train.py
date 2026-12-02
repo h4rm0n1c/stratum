@@ -775,13 +775,38 @@ def main():
 
     pending_async_optimizer_step = False
     pending_checkpoint: Optional[AsyncCheckpointHandle] = None
+    # GradScaler skip accounting. With the async optimizer, step N's result is
+    # only known when it is finished at the start of step N+1, so each result
+    # is also logged as its own "optimizer_step" event keyed by step number.
+    scaler_stats = {"skipped_total": 0, "skipped_consecutive": 0, "pending_step": None,
+                    "finished_step": None, "last_skipped": None, "last_scale": None}
+    scaler_enabled = bool(scaler.is_enabled() if hasattr(scaler, "is_enabled")
+                          else getattr(scaler, "enabled", False))
 
     def finish_optimizer_step() -> None:
         if async_optimizer_step:
             optimizer.synchronize()
-        if not optimizer.last_step_was_skipped():
+        skipped = bool(optimizer.last_step_was_skipped())
+        scale_used = float(scaler.get_scale())
+        if not skipped:
             optimizer.scheduler_step()
         scaler.update()
+        scaler_stats["finished_step"] = scaler_stats["pending_step"]
+        scaler_stats["last_skipped"] = skipped
+        scaler_stats["last_scale"] = scale_used
+        if skipped:
+            scaler_stats["skipped_total"] += 1
+            scaler_stats["skipped_consecutive"] += 1
+        else:
+            scaler_stats["skipped_consecutive"] = 0
+        event = {"event": "optimizer_step", "step": scaler_stats["finished_step"],
+                 "skipped": skipped, "grad_scale": scale_used,
+                 "skipped_total": scaler_stats["skipped_total"]}
+        log_event(event)
+        if skipped and scaler_stats["skipped_consecutive"] in (3, 10, 100):
+            jprint({"event": "warning", "msg": "grad_scaler_skipping_steps",
+                    "consecutive_skips": scaler_stats["skipped_consecutive"],
+                    "grad_scale": scale_used, "step": scaler_stats["finished_step"]})
 
     for step in range(start_step + 1, args.steps + 1):
         batch = next(data_cycle)
@@ -929,6 +954,7 @@ def main():
                 ), file=sys.stderr, flush=True)
             raise
 
+        scaler_stats["pending_step"] = step
         if async_optimizer_step:
             optimizer.step(async_step=True, scaler=scaler)
             pending_async_optimizer_step = True
@@ -959,6 +985,13 @@ def main():
             "elapsed_min": round((time.time() - t0) / 60, 2),
             "rss_gib": rss_gib,
         }
+        if scaler_enabled:
+            # With the async optimizer these describe the most recently
+            # finished step (usually step-1), named by optimizer_step_finished.
+            log_entry["optimizer_step_finished"] = scaler_stats["finished_step"]
+            log_entry["optimizer_skipped"] = scaler_stats["last_skipped"]
+            log_entry["grad_scale"] = scaler_stats["last_scale"]
+            log_entry["skipped_steps_total"] = scaler_stats["skipped_total"]
         if args.optimizer in {"muon", "muonclip"} and args.muon_qk_mode == "clip":
             qk_stats = list(optimizer.last_qk_clip_stats.values())
             log_entry["qk_clip_max_s"] = round(
