@@ -134,15 +134,53 @@ sequence. Limits: no sliding window (`window_size` raises), and bf16 needs
 sm_80+ in this kernel, so sm_60/sm_75 runs must use fp16 with GradScaler.
 sm_70/sm_80+ never drop down to SDPA; they still require their flash package.
 
-Thanks to @an80sPWNstar, whose sm_60 questions led to the SDPA backend and
-the QK-Clip `exact_flash` fix.
+QK-Clip statistics (`--muon-qk-stat-mode`):
 
-QK-Clip without flash: SDPA cannot return exact per-head max logits, so
-`--muon-qk-stat-mode auto` (and `bound`) use the norm-product upper bound
-`max|q| * max|k| * scale`. That bound is conservative: it may clip earlier
-than exact logits would, but it never misses an over-threshold head.
-`exact_flash` now fails loudly on SDPA and on the CPU eager path. Before,
-the eager path recorded no stats, so QK-Clip silently never clipped.
+| Mode | Statistic | Notes |
+|---|---|---|
+| `auto` (default) | exact max logit: from the flash kernel if it can return it, else `exact_recompute` | recompute is a chunked no-grad Q·Kᵀ pass with causal/packed/window masking; skipped during activation-checkpoint recompute; ~1% step time on Qwen3-4B |
+| `bound` | norm-product bound `max|q|·max|k|·scale` | cheap but very loose: P100 measurements on Qwen3-4B showed a median bound/exact ratio of ~30 (596 vs 47.6), so ~150 heads were clipped every step for no reason |
+| `exact_flash` | flash-kernel max logits only | fails loudly on SDPA and eager paths |
+
+LoRA/QLoRA guard: with frozen Q/K base weights, QK-Clip can only scale the
+adapter (`lora_B`) rows, which cannot reduce the logits the base model already
+produces. Each head's limit is raised to its first observed (base-model) level,
+so clipping only limits growth that the adapter adds. Training logs report
+these heads as `qk_clip_baseline_heads`.
+
+Thanks to @an80sPWNstar, whose sm_60 questions led to the SDPA backend and
+the QK-Clip `exact_flash` fix. Their P100 testing then found the step-4 NaN
+(side-stream weight lifetime), the loose QK-Clip bound and its erosion of
+LoRA adapters, and the Qwen3 packing crash (see runtime correctness notes).
+`exact_flash` fails loudly on SDPA and on the CPU eager path; previously the
+eager path recorded no stats, so QK-Clip silently never clipped.
+
+### Runtime correctness notes (2026-12-03)
+
+- **Side-stream weight lifetime.** `ensure_weights`, `free_weights` and NF4
+  prefetch `finalize` call `record_stream` for the consuming streams. Before
+  this, weights materialized on `param_upstream` (or a prefetch stream) were
+  freed back to that stream's allocator pool while compute kernels could
+  still read them. Timing-fed re-planning (`--adapt-plan-every`, default 2)
+  switches to per-layer groups around step 4, and from then on each layer
+  is freed right after its forward. The next layer's upload could then
+  overwrite live weights: loss went NaN at step 4, or with `--timing-jsonl`
+  (whose event syncs hide the race) every optimizer step was skipped from
+  step 4 on. Reproduced on V100 with Qwen3-4B for both SDPA and
+  `flash_attn_v100`; reported on P100 by @an80sPWNstar.
+- **GradScaler visibility.** Every optimizer step logs an `optimizer_step`
+  event (`skipped`, `grad_scale`, `skipped_total`) to `training.jsonl`. Step
+  records carry `optimizer_skipped`, `grad_scale`, `skipped_steps_total` and
+  `optimizer_step_finished` (with the async optimizer this is usually
+  step-1). Three, ten or a hundred consecutive skips print a
+  `grad_scaler_skipping_steps` warning.
+- **Packing on dense adapters.** Qwen3, Llama and Qwen3-MoE now run packed
+  batches (the default) through `stratum/model/packed_attention.py` using
+  the capability-dispatched varlen kernel. Qwen3-MoE also wraps its sparse
+  MoE blocks for 2D packed input. Packed sliding-window layers raise and ask
+  for `--no-packing`.
+- **Blocked postfix loss** sums per-token cross-entropy in fp32. The fp16
+  block sum overflowed and logged `loss: inf` (finite gradients) on LFM2.5.
 
 ### Build discipline
 

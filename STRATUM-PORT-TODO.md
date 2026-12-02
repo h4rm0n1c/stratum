@@ -369,8 +369,19 @@ Source: `train_lfm25_roundpipe_lora.py:120-298`
 - [x] LFM25 unpacked (`--no-packing`) flash path no longer transposes flash
   output back to (B,H,S,D) before reshape; this scrambled heads and positions.
   This bug is also in qz-roundpipe `scripts/patch_lfm25_volta_attention.py`.
-- [ ] LFM2.5 smoke reports `loss: Infinity` at clean HEAD f0ad054 (batch 2 /
-  mb 2, 8192, tensor-split 9 32). This predates the attention dispatcher change; investigate.
+- [x] Missing `record_stream` on side-stream weights caused NaN/skipped steps
+  after timing-fed re-planning switched to per-layer groups (P100 report,
+  reproduced on V100). Fixed in `stratum/upload.py`.
+- [x] GradScaler skip/scale logging (`optimizer_step` events, step fields).
+- [x] Packed (varlen) training for Qwen3, Llama and Qwen3-MoE adapters.
+- [x] QK-Clip `auto` uses exact recomputed max logits without flash; LoRA
+  baseline guard prevents eroding adapters on heads whose base-model logits
+  exceed the threshold.
+- [x] Blocked postfix loss fp16 sum overflow (`loss: inf`) fixed.
+- [ ] LFM2.5 loss is ~11.7 (worse than uniform over the vocab, ln V ≈ 11.1) on the
+  2026-12-03 smoke; the June baseline's 10.56 was also near-random. Qwen3
+  trains normally through the same pipeline. Investigate the LFM2.5-specific
+  path (3D expert NF4, ShortConv packing, model revision dd83f5cb, labels).
 - [x] LFM25 and Qwen35 `_FlashBackend` NamedTuple pattern — structured backend
   selection with hard failure on flash kernel error.
 
