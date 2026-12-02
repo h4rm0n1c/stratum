@@ -52,6 +52,7 @@ from stratum.utils import get_device_info, gpu_memory_snapshot, set_log_level
 from stratum.watchdog import mark_phase, mark_memory_phase, memory_snapshot, set_log_file as watchdog_set_log_file
 from stratum.grad_scaler import GradScaler as CPUOffloadGradScaler
 from stratum.output import set_verbose
+from stratum.data.training_validation import validate_training_record
 
 
 def jprint(d: dict) -> None:
@@ -133,6 +134,7 @@ class PretokJsonlDataset(Dataset):
                     n = len(row["input_ids"])
                     if max_seq_len and n > max_seq_len:
                         continue
+                    validate_training_record(row)
                     self.rows.append({
                         "input_ids": row["input_ids"],
                         "attention_mask": row.get("attention_mask", [1] * n),
