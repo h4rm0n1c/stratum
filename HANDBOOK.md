@@ -134,7 +134,7 @@ sequence. Limits: no sliding window (`window_size` raises), and bf16 needs
 sm_80+ in this kernel, so sm_60/sm_75 runs must use fp16 with GradScaler.
 sm_70/sm_80+ never drop down to SDPA; they still require their flash package.
 
-Thanks to @an80sPWNstarm, whose sm_60 questions led to the SDPA backend and
+Thanks to @an80sPWNstar, whose sm_60 questions led to the SDPA backend and
 the QK-Clip `exact_flash` fix.
 
 QK-Clip without flash: SDPA cannot return exact per-head max logits, so
