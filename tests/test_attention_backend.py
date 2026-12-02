@@ -197,7 +197,7 @@ class QkClipWithoutFlashTest(unittest.TestCase):
         setattr(module, QK_CLIP_STAT_MODE_ATTR, mode)
         return module
 
-    def test_auto_mode_uses_bound_and_calls_sdpa_once(self):
+    def test_auto_mode_uses_exact_recompute_and_calls_sdpa_once(self):
         module = self._module("auto")
         calls = []
 
@@ -215,7 +215,7 @@ class QkClipWithoutFlashTest(unittest.TestCase):
         )
         self.assertEqual(len(calls), 1)
         self.assertNotIn("return_max_logits", calls[0])
-        self.assertEqual(getattr(module, QK_CLIP_STAT_SOURCE_ATTR), "bound")
+        self.assertEqual(getattr(module, QK_CLIP_STAT_SOURCE_ATTR), "exact_recompute")
         torch.testing.assert_close(getattr(module, QK_CLIP_STATS_ATTR), torch.tensor([4.0, 4.0]))
 
     def test_real_sdpa_backend_is_marked_without_max_logits(self):

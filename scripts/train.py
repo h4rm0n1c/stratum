@@ -1009,6 +1009,9 @@ def main():
             log_entry["qk_clip_bound_layers"] = sum(
                 int(s.get("bound_layers", 0)) for s in qk_stats
             )
+            log_entry["qk_clip_baseline_heads"] = sum(
+                int(s.get("baseline_heads", 0)) for s in qk_stats
+            )
         gpu_snapshots = {}
         for d in devices:
             vs = gpu_memory_snapshot(d["id"])

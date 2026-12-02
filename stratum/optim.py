@@ -66,6 +66,7 @@ def _empty_qk_clip_stats() -> dict[str, int | float]:
         "min_gamma": 1.0,
         "exact_layers": 0,
         "bound_layers": 0,
+        "baseline_heads": 0,
     }
 
 

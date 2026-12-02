@@ -1,10 +1,22 @@
 """QK-Clip support for Muon training.
 
 Attention wrappers record per-head attention-logit statistics for the current
-step. Exact flash-kernel max logits are preferred when the installed backend
-exposes them; otherwise the portable fallback is a conservative norm-product
-upper bound. After the optimizer update, trainable Q/K projection rows are
-rescaled when the statistic exceeds the configured threshold.
+step. Sources, best first:
+
+- ``exact_flash``: max logits returned by a patched flash kernel;
+- ``exact_recompute``: the true causal max logit, recomputed in bounded
+  query chunks without gradients (used by ``auto`` when the kernel cannot
+  return max logits, e.g. stock flash_attn or SDPA);
+- ``bound``: the norm-product upper bound ``max|q| * max|k| * scale``. It is
+  cheap but can be tens of times looser than the real logit, so it is only
+  used when explicitly requested with ``--muon-qk-stat-mode bound``.
+
+After the optimizer update, trainable Q/K projection rows are rescaled when
+the statistic exceeds the configured threshold. When the base Q/K weights are
+frozen (LoRA/QLoRA), only the adapter rows can be scaled, which cannot reduce
+logits produced by the base model. Each head's threshold is therefore raised
+to its first observed (base-model) level, so clipping only limits growth that
+the adapter adds on top of the base model.
 """
 
 from __future__ import annotations
@@ -21,7 +33,10 @@ QK_CLIP_STATS_ATTR = "_stratum_qk_clip_smax"
 QK_CLIP_ENABLED_ATTR = "_stratum_qk_clip_enabled"
 QK_CLIP_STAT_MODE_ATTR = "_stratum_qk_clip_stat_mode"
 QK_CLIP_STAT_SOURCE_ATTR = "_stratum_qk_clip_stat_source"
+QK_CLIP_BASELINE_ATTR = "_stratum_qk_clip_baseline"
 QK_CLIP_STAT_MODES = {"auto", "bound", "exact_flash"}
+EXACT_SOURCES = {"exact_flash", "exact_recompute"}
+_EXACT_CHUNK_ELEMENTS = 1 << 25
 
 
 def record_qk_clip_stats(
@@ -30,25 +45,44 @@ def record_qk_clip_stats(
     key_states: torch.Tensor,
     *,
     scaling: float,
+    cu_seqlens: torch.Tensor | None = None,
+    window_size: Any = None,
 ) -> None:
-    """Record per-query-head attention-logit upper bounds on *module*.
+    """Record per-query-head attention-logit statistics on *module*.
+
+    Used when the attention kernel did not return exact max logits. ``auto``
+    records the exact causal max (``exact_recompute``); ``bound`` records the
+    norm-product upper bound; ``exact_flash`` refuses, because only a flash
+    kernel can satisfy it.
 
     ``query_states``/``key_states`` may be ``(batch, heads, seq, dim)`` or
-    packed ``(tokens, heads, dim)``. When key/value heads are grouped, key head
-    bounds are repeated to query-head count before combining.
+    packed ``(tokens, heads, dim)`` with *cu_seqlens*. Grouped key/value heads
+    are expanded to the query-head count.
     """
     if not bool(getattr(module, QK_CLIP_ENABLED_ATTR, False)):
         return
-    if _qk_clip_stat_mode(module) == "exact_flash":
-        # Only non-flash paths (eager, or SDPA through the flash wrapper's
-        # fallback, which raises first) reach here in exact_flash mode. Skipping
-        # silently would leave no stats, so QK-Clip would never clip.
+    mode = _qk_clip_stat_mode(module)
+    if mode == "exact_flash":
+        # Only non-flash paths reach here in exact_flash mode. Skipping silently
+        # would record no stats, so QK-Clip would never clip.
         raise RuntimeError(
             "--muon-qk-stat-mode exact_flash needs a flash backend that returns "
-            "per-head max logits, but this attention path can only provide the "
-            "norm-product bound; use --muon-qk-stat-mode auto or bound"
+            "per-head max logits, but this attention path cannot; use "
+            "--muon-qk-stat-mode auto (exact recompute) or bound"
         )
+    if _in_backward_recompute():
+        # Activation-checkpoint recompute repeats the forward with identical
+        # inputs and weights; the forward pass already recorded these stats.
+        return
     with torch.no_grad():
+        if mode == "auto":
+            smax = exact_max_logits(
+                query_states.detach(), key_states.detach(), scaling=scaling,
+                cu_seqlens=cu_seqlens, window_size=window_size,
+            )
+            if smax is not None:
+                _record_qk_clip_smax(module, smax, source="exact_recompute")
+            return
         q = _heads_first(query_states.detach())
         k = _heads_first(key_states.detach())
         if q.numel() == 0 or k.numel() == 0:
@@ -61,6 +95,91 @@ def record_qk_clip_stats(
             k_max = k_max.repeat_interleave(q_max.numel() // k_max.numel())
         smax = q_max * k_max * float(scaling)
         _record_qk_clip_smax(module, smax, source="bound")
+
+
+def _in_backward_recompute() -> bool:
+    try:
+        from stratum.context import doing_recompute
+        if doing_recompute():
+            return True
+    except ImportError:
+        pass
+    try:
+        # Non-reentrant torch.utils.checkpoint recomputes inside backward.
+        return torch._C._current_graph_task_id() != -1
+    except AttributeError:
+        return False
+
+
+def exact_max_logits(
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    *,
+    scaling: float,
+    cu_seqlens: torch.Tensor | None = None,
+    window_size: Any = None,
+    chunk_elements: int = _EXACT_CHUNK_ELEMENTS,
+) -> torch.Tensor | None:
+    """Exact per-query-head max causal attention logit, in bounded memory.
+
+    Batched inputs are ``(batch, heads, seq, dim)``; packed inputs are
+    ``(tokens, heads, dim)`` split by *cu_seqlens* (one sequence if omitted).
+    Query rows are processed in chunks so the score block never exceeds about
+    *chunk_elements* elements. Future keys (and keys outside a sliding
+    window) are excluded, matching what the attention kernel attends to.
+    """
+    window_left = -1
+    if window_size is not None and tuple(window_size) != (-1, -1):
+        window_left = int(tuple(window_size)[0])
+    if query_states.ndim == 4:
+        return _causal_max_logits(query_states, key_states, scaling, window_left, chunk_elements)
+    if query_states.ndim != 3:
+        raise ValueError(f"unsupported QK tensor rank for QK-Clip: {query_states.ndim}")
+    total = query_states.shape[0]
+    bounds = [0, total] if cu_seqlens is None else [int(x) for x in cu_seqlens.tolist()]
+    result = None
+    for s, e in zip(bounds[:-1], bounds[1:]):
+        if e <= s:
+            continue
+        seg = _causal_max_logits(
+            query_states[s:e].permute(1, 0, 2).unsqueeze(0),
+            key_states[s:e].permute(1, 0, 2).unsqueeze(0),
+            scaling, window_left, chunk_elements,
+        )
+        result = seg if result is None else torch.maximum(result, seg)
+    return result
+
+
+def _causal_max_logits(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    scaling: float,
+    window_left: int,
+    chunk_elements: int,
+) -> torch.Tensor:
+    batch, q_heads, seq, _ = q.shape
+    k_heads = k.shape[1]
+    if k.shape[2] != seq:
+        raise ValueError("exact QK-Clip statistics expect equal query/key lengths")
+    if q_heads != k_heads:
+        if k_heads == 0 or q_heads % k_heads:
+            raise ValueError(f"query heads ({q_heads}) not divisible by key heads ({k_heads})")
+        k = k.repeat_interleave(q_heads // k_heads, dim=1)
+    out = torch.full((q_heads,), float("-inf"), device=q.device, dtype=torch.float32)
+    chunk = max(1, min(seq, chunk_elements // max(1, batch * q_heads * seq)))
+    for q0 in range(0, seq, chunk):
+        q1 = min(seq, q0 + chunk)
+        k0 = 0 if window_left < 0 else max(0, q0 - window_left)
+        scores = torch.matmul(q[:, :, q0:q1], k[:, :, k0:q1].transpose(-1, -2)).float()
+        scores.mul_(float(scaling))
+        qi = torch.arange(q0, q1, device=q.device)[:, None]
+        kj = torch.arange(k0, q1, device=q.device)[None, :]
+        valid = kj <= qi
+        if window_left >= 0:
+            valid &= kj >= qi - window_left
+        scores.masked_fill_(~valid, float("-inf"))
+        out = torch.maximum(out, scores.amax(dim=(0, 2, 3)))
+    return out
 
 
 def record_qk_clip_exact_stats(module: nn.Module, max_logits: torch.Tensor) -> None:
@@ -97,8 +216,12 @@ def flash_attention_with_qk_clip_stats(
         return fn(q, k, v, **flash_kwargs)
 
     mode = _qk_clip_stat_mode(module)
+    stat_kwargs = {
+        "cu_seqlens": flash_kwargs.get("cu_seqlens_q"),
+        "window_size": flash_kwargs.get("window_size"),
+    }
     if mode == "bound":
-        record_qk_clip_stats(module, query_states, key_states, scaling=scaling)
+        record_qk_clip_stats(module, query_states, key_states, scaling=scaling, **stat_kwargs)
         return fn(q, k, v, **flash_kwargs)
 
     if getattr(fn, "supports_return_max_logits", None) is False:
@@ -107,7 +230,7 @@ def flash_attention_with_qk_clip_stats(
                 f"{backend_name} cannot return per-head max logits required "
                 "by --muon-qk-stat-mode exact_flash; use auto or bound"
             )
-        record_qk_clip_stats(module, query_states, key_states, scaling=scaling)
+        record_qk_clip_stats(module, query_states, key_states, scaling=scaling, **stat_kwargs)
         return fn(q, k, v, **flash_kwargs)
 
     exact_kwargs = dict(flash_kwargs)
@@ -120,7 +243,7 @@ def flash_attention_with_qk_clip_stats(
                 f"{backend_name} does not expose return_max_logits=True required "
                 "by --muon-qk-stat-mode exact_flash"
             ) from exc
-        record_qk_clip_stats(module, query_states, key_states, scaling=scaling)
+        record_qk_clip_stats(module, query_states, key_states, scaling=scaling, **stat_kwargs)
         return fn(q, k, v, **flash_kwargs)
 
     attn_output, max_logits = _split_flash_attention_result(result)
@@ -130,7 +253,7 @@ def flash_attention_with_qk_clip_stats(
                 f"{backend_name} accepted return_max_logits=True but did not return "
                 "per-head max logits for QK-Clip"
             )
-        record_qk_clip_stats(module, query_states, key_states, scaling=scaling)
+        record_qk_clip_stats(module, query_states, key_states, scaling=scaling, **stat_kwargs)
     else:
         record_qk_clip_exact_stats(module, max_logits)
     return attn_output
@@ -161,6 +284,7 @@ def apply_qk_clip_to_modules(
             "min_gamma": 1.0,
             "exact_layers": 0,
             "bound_layers": 0,
+            "baseline_heads": 0,
         }
 
     layers = 0
@@ -169,6 +293,7 @@ def apply_qk_clip_to_modules(
     min_gamma = 1.0
     exact_layers = 0
     bound_layers = 0
+    baseline_heads = 0
     visited_modules: set[int] = set()
     for root in modules:
         for module in root.modules():
@@ -182,12 +307,14 @@ def apply_qk_clip_to_modules(
             clear_qk_clip_stats(module)
             if not torch.is_tensor(smax) or smax.numel() == 0:
                 continue
-            if source == "exact_flash":
+            if source in EXACT_SOURCES:
                 exact_layers += 1
             else:
                 bound_layers += 1
             smax_f = smax.float()
-            gamma = torch.clamp(threshold / torch.clamp_min(smax_f, 1e-12), max=1.0)
+            limit = _head_thresholds(module, smax_f, threshold)
+            baseline_heads += int((limit > threshold).sum().item())
+            gamma = torch.clamp(limit / torch.clamp_min(smax_f, 1e-12), max=1.0)
             if bool(torch.all(gamma >= 1.0)):
                 max_s = max(max_s, float(smax_f.max().item()))
                 continue
@@ -225,7 +352,39 @@ def apply_qk_clip_to_modules(
         "min_gamma": min_gamma,
         "exact_layers": exact_layers,
         "bound_layers": bound_layers,
+        "baseline_heads": baseline_heads,
     }
+
+
+def _head_thresholds(module: nn.Module, smax: torch.Tensor, threshold: float) -> torch.Tensor:
+    """Per-head clip limits; raised to the base-model level when Q/K bases are frozen.
+
+    With a frozen base (LoRA/QLoRA), scaling adapter rows cannot reduce the
+    logits the base model already produces. Clipping such heads every step
+    would only shrink the adapter towards zero. The first observation is
+    taken before the adapter has moved (PEFT initializes ``lora_B`` to zero),
+    so it records the base model's level.
+    """
+    if not _qk_base_frozen(module):
+        return torch.full_like(smax, float(threshold))
+    baseline = getattr(module, QK_CLIP_BASELINE_ATTR, None)
+    if baseline is None or baseline.numel() != smax.numel():
+        baseline = smax.detach().float().cpu().clone()
+        setattr(module, QK_CLIP_BASELINE_ATTR, baseline)
+    return torch.clamp_min(baseline.to(smax.device), float(threshold))
+
+
+def _qk_base_frozen(module: nn.Module) -> bool:
+    for proj_name in ("q_proj", "k_proj", "qkv_proj", "c_attn", "Wqkv"):
+        proj = getattr(module, proj_name, None)
+        if proj is None:
+            continue
+        for name, param in proj.named_parameters():
+            leaf = name.rsplit(".", 1)[-1]
+            if leaf == "weight" and "lora" not in name.lower() and not param.requires_grad:
+                return True
+        return False
+    return False
 
 
 def _qk_clip_stat_mode(module: nn.Module) -> str:
@@ -241,8 +400,8 @@ def _record_qk_clip_smax(module: nn.Module, smax: torch.Tensor, *, source: str) 
     if prev is not None and prev.numel() == smax.numel():
         smax = torch.maximum(prev.to(device=smax.device, dtype=smax.dtype), smax)
         prev_source = str(getattr(module, QK_CLIP_STAT_SOURCE_ATTR, source))
-        if prev_source == "exact_flash":
-            source = "exact_flash"
+        if prev_source in EXACT_SOURCES and source not in EXACT_SOURCES:
+            source = prev_source
     setattr(module, QK_CLIP_STATS_ATTR, smax.cpu())
     setattr(module, QK_CLIP_STAT_SOURCE_ATTR, source)
 

@@ -7,6 +7,7 @@ from stratum.grad_scaler import GradScaler as CPUOffloadGradScaler
 from stratum.muon import MuonAdamW
 from stratum.optim import PerDeviceOptimizer
 from stratum.qk_clip import (
+    QK_CLIP_STAT_SOURCE_ATTR,
     QK_CLIP_ENABLED_ATTR,
     QK_CLIP_STAT_MODE_ATTR,
     QK_CLIP_STATS_ATTR,
@@ -339,7 +340,7 @@ class PerDeviceOptimizerTests(unittest.TestCase):
         self.assertTrue(torch.equal(out, q + v))
         self.assertTrue(torch.equal(getattr(module, QK_CLIP_STATS_ATTR), torch.tensor([125.0])))
 
-    def test_qk_clip_flash_helper_auto_falls_back_to_bound(self):
+    def test_qk_clip_flash_helper_auto_falls_back_to_exact_recompute(self):
         module = torch.nn.Module()
         setattr(module, QK_CLIP_ENABLED_ATTR, True)
         setattr(module, QK_CLIP_STAT_MODE_ATTR, "auto")
@@ -367,6 +368,7 @@ class PerDeviceOptimizerTests(unittest.TestCase):
 
         self.assertTrue(torch.equal(out, q + v))
         self.assertTrue(torch.allclose(getattr(module, QK_CLIP_STATS_ATTR), torch.tensor([2.0])))
+        self.assertEqual(getattr(module, QK_CLIP_STAT_SOURCE_ATTR), "exact_recompute")
 
     def test_qk_clip_flash_helper_exact_mode_requires_backend_support(self):
         module = torch.nn.Module()
