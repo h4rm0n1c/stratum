@@ -114,6 +114,33 @@ P2P-capable homogeneous cards. Validate on the no-peer host-staged path with
 `--tensor-split 10 32` unless the change is provably unrelated to device
 placement or transfer.
 
+### Attention backends by GPU capability
+
+`stratum/attention_backend.py` is the single capability dispatcher used by
+every model wrapper (`llama`, `qwen3`, `qwen3_moe`, `qwen35`, `qwen35_moe`,
+`lfm25`):
+
+| Capability | Backend | Notes |
+|---|---|---|
+| sm_70 (V100) | `flash_attn_v100` / `flash_attn_v100_varlen` | missing package is fatal |
+| sm_80+ (Ampere+) | `flash_attn` / `flash_attn_varlen` | missing package is fatal |
+| other CUDA sm_50+ (sm_60 P100, sm_61, sm_75) | `sdpa_efficient` / `sdpa_efficient_varlen` | PyTorch SDPA limited to `SDPBackend.EFFICIENT_ATTENTION` |
+
+The SDPA backend is the non-flash GPU path. It is non-quadratic: if the
+memory-efficient kernel rejects an input, it raises instead of running the
+math kernel. It takes flash-attn calling conventions, so GQA and packed
+`cu_seqlens` batches work unchanged; varlen runs one SDPA call per packed
+sequence. Limits: no sliding window (`window_size` raises), and bf16 needs
+sm_80+ in this kernel, so sm_60/sm_75 runs must use fp16 with GradScaler.
+sm_70/sm_80+ never drop down to SDPA; they still require their flash package.
+
+QK-Clip without flash: SDPA cannot return exact per-head max logits, so
+`--muon-qk-stat-mode auto` (and `bound`) use the norm-product upper bound
+`max|q| * max|k| * scale`. That bound is conservative: it may clip earlier
+than exact logits would, but it never misses an over-threshold head.
+`exact_flash` now fails loudly on SDPA and on the CPU eager path. Before,
+the eager path recorded no stats, so QK-Clip silently never clipped.
+
 ### Build discipline
 
 Use two Docker build paths:

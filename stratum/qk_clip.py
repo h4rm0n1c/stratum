@@ -40,7 +40,14 @@ def record_qk_clip_stats(
     if not bool(getattr(module, QK_CLIP_ENABLED_ATTR, False)):
         return
     if _qk_clip_stat_mode(module) == "exact_flash":
-        return
+        # Only non-flash paths (eager, or SDPA through the flash wrapper's
+        # fallback, which raises first) reach here in exact_flash mode. Skipping
+        # silently would leave no stats, so QK-Clip would never clip.
+        raise RuntimeError(
+            "--muon-qk-stat-mode exact_flash needs a flash backend that returns "
+            "per-head max logits, but this attention path can only provide the "
+            "norm-product bound; use --muon-qk-stat-mode auto or bound"
+        )
     with torch.no_grad():
         q = _heads_first(query_states.detach())
         k = _heads_first(key_states.detach())
@@ -91,6 +98,15 @@ def flash_attention_with_qk_clip_stats(
 
     mode = _qk_clip_stat_mode(module)
     if mode == "bound":
+        record_qk_clip_stats(module, query_states, key_states, scaling=scaling)
+        return fn(q, k, v, **flash_kwargs)
+
+    if getattr(fn, "supports_return_max_logits", None) is False:
+        if mode == "exact_flash":
+            raise RuntimeError(
+                f"{backend_name} cannot return per-head max logits required "
+                "by --muon-qk-stat-mode exact_flash; use auto or bound"
+            )
         record_qk_clip_stats(module, query_states, key_states, scaling=scaling)
         return fn(q, k, v, **flash_kwargs)
 

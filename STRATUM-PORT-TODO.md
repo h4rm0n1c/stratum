@@ -359,6 +359,18 @@ Source: `train_lfm25_roundpipe_lora.py:120-298`
 - [x] Qwen35 full-attention wrapper dispatches to standard `flash_attn` on
   Ampere+ and `flash_attn_v100` on V100. This is required for heterogeneous
   splits where a full-attention layer lands on either the RTX 3080 or V100.
+- [x] Shared capability dispatcher `stratum/attention_backend.py` (2026-12-03):
+  all model wrappers use it; non-flash CUDA GPUs (sm_60 P100, sm_61, sm_75) get
+  an SDPA memory-efficient-only backend (no math fallback) with flash-style
+  batched + varlen entry points. Validated fp16 fwd/bwd on V100 hd 64/128/256.
+- [x] QK-Clip `exact_flash` fails loudly on non-flash paths (eager previously
+  recorded nothing, silently disabling clipping); SDPA uses the norm-product
+  bound in `auto` mode with a single kernel call.
+- [x] LFM25 unpacked (`--no-packing`) flash path no longer transposes flash
+  output back to (B,H,S,D) before reshape; this scrambled heads and positions.
+  This bug is also in qz-roundpipe `scripts/patch_lfm25_volta_attention.py`.
+- [ ] LFM2.5 smoke reports `loss: Infinity` at clean HEAD f0ad054 (batch 2 /
+  mb 2, 8192, tensor-split 9 32). This predates the attention dispatcher change; investigate.
 - [x] LFM25 and Qwen35 `_FlashBackend` NamedTuple pattern — structured backend
   selection with hard failure on flash kernel error.
 

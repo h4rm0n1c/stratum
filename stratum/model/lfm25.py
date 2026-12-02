@@ -6,7 +6,7 @@ Includes capability-dispatched flash attention for mixed RTX 3080/V100 runs.
 from __future__ import annotations
 
 import inspect
-from typing import Any, Callable, NamedTuple, Optional, Union, cast
+from typing import Any, Callable, Optional, Union, cast
 
 import torch
 import torch.nn as nn
@@ -32,6 +32,7 @@ from stratum.context import (
     get_recompute_data,
     save_for_recompute,
 )
+from stratum.attention_backend import AttentionBackend, select_attention_backend
 from stratum.qk_clip import flash_attention_with_qk_clip_stats, record_qk_clip_stats
 from stratum.moe import (load_balancing_loss_func, patch_moe_block_for_packing,
                          patch_moe_block_for_router_logits, pop_router_logits)
@@ -120,10 +121,6 @@ def _patch_lfm25_short_conv_for_packing(model: nn.Module) -> int:
 # Capability-dispatched flash attention for LFM2.5 (head_dim=64).
 # ---------------------------------------------------------------------------
 
-class _FlashBackend(NamedTuple):
-    name: str
-    fn: Callable[..., torch.Tensor]
-
 
 class Lfm25FlashAttention(Lfm2MoeAttention):
     """LFM2.5 MoE attention using flash-attention.
@@ -131,54 +128,19 @@ class Lfm25FlashAttention(Lfm2MoeAttention):
     Dispatches to the right backend based on GPU architecture:
     - sm_70 (V100): flash_attn_v100
     - sm_80+ / sm_86 (Ampere+): flash_attn
+    - other CUDA sm_50+ (e.g. sm_60 P100, sm_75): SDPA memory-efficient kernel
 
     CPU/non-CUDA execution may use eager for local tests. CUDA execution must
     use a flash backend; silent quadratic fallback is not acceptable here.
     """
 
-    def _select_flash_backend(self, device: torch.device) -> _FlashBackend | None:
+    def _select_flash_backend(self, device: torch.device) -> AttentionBackend | None:
         """Pick the non-quadratic attention backend for the current GPU."""
-        if device.type != "cuda":
-            return None
-        try:
-            sm = torch.cuda.get_device_capability(device)
-        except RuntimeError:
-            return None
-        if sm[0] == 7 and sm[1] == 0:
-            try:
-                from flash_attn_v100 import flash_attn_func as fn
-                return _FlashBackend("flash_attn_v100", fn)
-            except ImportError:
-                return None
-        if sm[0] >= 8:
-            try:
-                from flash_attn import flash_attn_func as fn
-                return _FlashBackend("flash_attn", fn)
-            except ImportError:
-                return None
-        return None
+        return select_attention_backend(device)
 
-    def _select_varlen_flash_backend(self, device: torch.device) -> _FlashBackend | None:
-        """Pick the varlen flash attention backend for the current GPU."""
-        if device.type != "cuda":
-            return None
-        try:
-            sm = torch.cuda.get_device_capability(device)
-        except RuntimeError:
-            return None
-        if sm[0] == 7 and sm[1] == 0:
-            try:
-                from flash_attn_v100 import flash_attn_varlen_func as fn
-                return _FlashBackend("flash_attn_v100_varlen", fn)
-            except ImportError:
-                return None
-        if sm[0] >= 8:
-            try:
-                from flash_attn import flash_attn_varlen_func as fn
-                return _FlashBackend("flash_attn_varlen", fn)
-            except ImportError:
-                return None
-        return None
+    def _select_varlen_flash_backend(self, device: torch.device) -> AttentionBackend | None:
+        """Pick the varlen non-quadratic attention backend for the current GPU."""
+        return select_attention_backend(device, varlen=True)
 
     def forward(
         self,
@@ -313,7 +275,10 @@ class Lfm25FlashAttention(Lfm2MoeAttention):
                     softmax_scale=self.scaling,
                     causal=True,
                 )
-                attn_output = attn_output.transpose(1, 2).contiguous()
+                # Flash returns (batch, seq, heads, head_dim), which is already the
+                # layout the reshape below expects (same as eager_attention_forward).
+                # Do not transpose back to (batch, heads, seq, head_dim): that mixes
+                # up heads and positions when reshaped to (batch, seq, hidden).
             except RuntimeError as exc:
                 raise RuntimeError(
                     f"{flash_backend.name} failed for LFM2.5 layer {self.layer_idx}; "

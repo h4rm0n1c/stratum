@@ -6,7 +6,7 @@ Includes capability-dispatched flash attention for mixed RTX 3080/V100 runs.
 from __future__ import annotations
 
 import inspect
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, Optional
 
 import torch
 import torch.nn as nn
@@ -31,6 +31,7 @@ from stratum.context import (
     get_recompute_data,
     save_for_recompute,
 )
+from stratum.attention_backend import AttentionBackend, select_attention_backend
 from stratum.qk_clip import flash_attention_with_qk_clip_stats, record_qk_clip_stats
 
 
@@ -39,10 +40,6 @@ def _compat_mask_call(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     return fn(**{k: v for k, v in kwargs.items() if k in sig.parameters})
 
 
-class _FlashBackend(NamedTuple):
-    name: str
-    fn: Callable[..., torch.Tensor]
-
 
 class LlamaFlashAttention(LlamaAttention):
     """Llama attention using capability-dispatched flash-attention.
@@ -50,6 +47,7 @@ class LlamaFlashAttention(LlamaAttention):
     Dispatches to the right backend based on GPU architecture:
     - sm_70 (V100): flash_attn_v100
     - sm_80+ (Ampere+): standard flash_attn
+    - other CUDA sm_50+ (e.g. sm_60 P100, sm_75): SDPA memory-efficient kernel
 
     Standard Llama has q_proj / k_proj / v_proj / o_proj with no gate and no
     q_norm/k_norm. GQA is handled natively by flash_attn (different num_heads_q
@@ -57,30 +55,9 @@ class LlamaFlashAttention(LlamaAttention):
     requires a flash backend and will not silently fall back.
     """
 
-    def _select_flash_backend(self, device: torch.device) -> _FlashBackend | None:
+    def _select_flash_backend(self, device: torch.device) -> AttentionBackend | None:
         """Pick the non-quadratic attention backend for the current GPU."""
-        if device.type != "cuda":
-            return None
-        try:
-            sm = torch.cuda.get_device_capability(device)
-        except RuntimeError:
-            return None
-
-        if sm[0] == 7 and sm[1] == 0:
-            try:
-                from flash_attn_v100 import flash_attn_func as fn
-                return _FlashBackend("flash_attn_v100", fn)
-            except ImportError:
-                return None
-
-        if sm[0] >= 8:
-            try:
-                from flash_attn import flash_attn_func as fn
-                return _FlashBackend("flash_attn", fn)
-            except ImportError:
-                return None
-
-        return None
+        return select_attention_backend(device)
 
     def forward(
         self,
