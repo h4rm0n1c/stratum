@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 from collections.abc import Mapping
 
+from .tool_translation import TOOL_NAME_MAP, translate_tool_call
+
 
 MAGPIE_NAME = "magpie-frontier-calib-v1"
 MAGPIE_TARGET_EXAMPLES = 24_576
@@ -401,10 +403,10 @@ def _content_to_text(content: Any) -> str:
             if not isinstance(item, dict):
                 continue
             typ = item.get("type")
-            if typ == "text" and isinstance(item.get("text"), str):
+            if typ in {"text", "input_text", "output_text"} and isinstance(item.get("text"), str):
                 parts.append(item["text"].strip())
             elif typ == "thinking":
-                parts.append("<thinking>")
+                parts.append(f"<thinking>\n{item.get('thinking', '')}\n</thinking>")
             elif typ in {"tool_use", "tool_call"}:
                 function = item.get("function")
                 function_name = function.get("name") if isinstance(function, dict) else None
@@ -449,6 +451,396 @@ def _content_list_has_structured_tool_items(content: Any) -> bool:
     )
 
 
+CODEX_RESPONSE_ITEM_TYPES = frozenset(
+    {
+        "message",
+        "reasoning",
+        "local_shell_call",
+        "function_call",
+        "function_call_output",
+        "custom_tool_call",
+        "custom_tool_call_output",
+        "tool_search_call",
+        "tool_search_output",
+        "web_search_call",
+        "image_generation_call",
+        "compaction",
+        "context_compaction",
+        "compaction_trigger",
+    }
+)
+
+
+def _stable_call_id(prefix: str, value: Any) -> str:
+    payload = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    return f"{prefix}_{hashlib.sha256(payload.encode('utf-8', errors='replace')).hexdigest()[:16]}"
+
+
+def _codex_call_id(call_id: str) -> str:
+    """Normalize call ID prefix to Codex ``call_`` format.
+
+    Known non-Codex ID prefixes that get normalized to ``call_``:
+
+    - ``toolu_`` — Claude-native (e.g. ``toolu_vrtx_01AbCd``)
+    - ``chatcmpl-tool-`` — OpenAI chat completions API
+      (e.g. ``chatcmpl-tool-bf67d1e6a18613d8``)
+
+    IDs that already use ``call_`` or another prefix are left unchanged.
+    """
+    for old_prefix in ("toolu_", "chatcmpl-tool-"):
+        if call_id.startswith(old_prefix):
+            return "call_" + call_id[len(old_prefix):]
+    return call_id
+
+
+def _codex_string_payload(value: Any, *, default: str = "") -> str:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _codex_output_payload(value: Any) -> str | list[Any]:
+    if isinstance(value, list):
+        return value
+    return _codex_string_payload(value)
+
+
+def _content_to_codex_items(content: Any, *, role: str) -> list[dict[str, Any]]:
+    text = _content_to_text(content)
+    if not text:
+        return []
+    typ = "output_text" if role == "assistant" else "input_text"
+    return [{"type": typ, "text": text}]
+
+
+def _normalize_codex_response_item(item: dict[str, Any]) -> dict[str, Any] | None:
+    if item.get("type") == "response.output_item.done" and isinstance(item.get("item"), dict):
+        item = item["item"]
+
+    typ = item.get("type")
+    if typ == "message":
+        role = str(item.get("role") or "").strip().lower()
+        if role not in {"system", "user", "assistant", "developer"}:
+            return None
+        content = item.get("content", [])
+        if isinstance(content, str):
+            content = _content_to_codex_items(content, role=role)
+        elif not isinstance(content, list):
+            content = _content_to_codex_items(content, role=role)
+        return {"type": "message", "role": role, "content": content}
+
+    if typ == "function_call":
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        call_id = item.get("call_id") or item.get("id") or _stable_call_id("call", item)
+        out = {
+            "type": "function_call",
+            "call_id": str(call_id),
+            "name": name.strip(),
+            "arguments": _codex_string_payload(item.get("arguments"), default="{}"),
+        }
+        namespace = item.get("namespace")
+        if isinstance(namespace, str) and namespace:
+            out["namespace"] = namespace
+        return out
+
+    if typ == "custom_tool_call":
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        call_id = item.get("call_id") or item.get("id") or _stable_call_id("custom_call", item)
+        out = {
+            "type": "custom_tool_call",
+            "call_id": str(call_id),
+            "name": name.strip(),
+            "input": _codex_string_payload(item.get("input")),
+        }
+        namespace = item.get("namespace")
+        if isinstance(namespace, str) and namespace:
+            out["namespace"] = namespace
+        status = item.get("status")
+        if isinstance(status, str) and status:
+            out["status"] = status
+        return out
+
+    if typ == "local_shell_call":
+        call_id = item.get("call_id") or item.get("id") or _stable_call_id("local_shell", item)
+        action = item.get("action") if isinstance(item.get("action"), dict) else {}
+        return {
+            "type": "local_shell_call",
+            "call_id": str(call_id),
+            "status": str(item.get("status") or "completed"),
+            "action": action,
+        }
+
+    if typ in {"function_call_output", "custom_tool_call_output"}:
+        call_id = item.get("call_id")
+        if not isinstance(call_id, str) or not call_id:
+            return None
+        out: dict[str, Any] = {
+            "type": typ,
+            "call_id": call_id,
+            "output": _codex_output_payload(item.get("output", "")),
+        }
+        name = item.get("name")
+        if typ == "custom_tool_call_output" and isinstance(name, str) and name:
+            out["name"] = name
+        status = item.get("status")
+        if isinstance(status, str) and status:
+            out["status"] = status
+        return out
+
+    if typ == "tool_search_call":
+        call_id = item.get("call_id") or item.get("id") or _stable_call_id("tool_search", item)
+        return {
+            "type": "tool_search_call",
+            "call_id": str(call_id),
+            "execution": str(item.get("execution") or "client"),
+            "arguments": item.get("arguments", {}),
+            **({"status": item["status"]} if isinstance(item.get("status"), str) else {}),
+        }
+
+    if typ == "tool_search_output":
+        call_id = item.get("call_id")
+        raw_tools = item.get("tools") if isinstance(item.get("tools"), list) else []
+        tools: list[dict[str, Any]] = []
+        for t in raw_tools:
+            if isinstance(t, dict) and t.get("type") == "namespace":
+                ns_name = t.get("name", "")
+                nested = t.get("tools") if isinstance(t.get("tools"), list) else []
+                for nt in nested:
+                    if isinstance(nt, dict):
+                        nt_copy = dict(nt)
+                        if ns_name:
+                            nt_copy["name"] = f"{ns_name}__{nt.get('name', '')}"
+                        tools.append(nt_copy)
+            else:
+                tools.append(t if isinstance(t, dict) else {})
+        out = {
+            "type": "tool_search_output",
+            "status": str(item.get("status") or "completed"),
+            "execution": str(item.get("execution") or "client"),
+            "tools": tools,
+        }
+        if isinstance(call_id, str) and call_id:
+            out["call_id"] = call_id
+        return out
+
+    if typ in {"web_search_call", "image_generation_call", "reasoning", "compaction", "context_compaction", "compaction_trigger"}:
+        return {key: value for key, value in item.items() if isinstance(key, str)}
+
+    return None
+
+
+def looks_like_codex_response_items(value: Any) -> bool:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return False
+    if isinstance(value, dict):
+        if value.get("type") == "response.output_item.done" and isinstance(value.get("item"), dict):
+            return True
+        return value.get("type") in CODEX_RESPONSE_ITEM_TYPES
+    if not isinstance(value, list):
+        return False
+    return any(isinstance(item, dict) and looks_like_codex_response_items(item) for item in value)
+
+
+def normalize_codex_response_items(value: Any) -> list[dict[str, Any]]:
+    """Normalize Codex Responses API history items to strict item objects."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+    if isinstance(value, dict):
+        if isinstance(value.get("input"), list) and looks_like_codex_response_items(value["input"]):
+            value = value["input"]
+        elif isinstance(value.get("response_items"), list):
+            value = value["response_items"]
+        elif isinstance(value.get("items"), list) and looks_like_codex_response_items(value["items"]):
+            value = value["items"]
+        else:
+            value = [value]
+    if not isinstance(value, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") != "message" and (item.get("type") in {"system", "developer", "user", "assistant"} or "role" in item):
+            role = str(item.get("role") or item.get("type") or "").strip().lower()
+            if role in {"system", "developer", "user", "assistant"}:
+                item = {"type": "message", "role": role, "content": _content_to_codex_items(item.get("content"), role=role)}
+        normalized_item = _normalize_codex_response_item(item)
+        if normalized_item is not None:
+            normalized.append(normalized_item)
+    return normalized
+
+
+def validate_codex_response_items(items: list[dict[str, Any]], *, require_outputs: bool = False) -> list[str]:
+    errors: list[str] = []
+    calls: dict[str, str] = {}
+    outputs: dict[str, str] = {}
+    tool_search_calls: set[str] = set()
+    tool_search_outputs: set[str] = set()
+    for idx, item in enumerate(items):
+        typ = item.get("type")
+        call_id = item.get("call_id")
+        if typ in {"function_call", "custom_tool_call", "local_shell_call"}:
+            if not isinstance(call_id, str) or not call_id:
+                errors.append(f"items[{idx}].call_id must be non-empty string")
+                continue
+            calls[call_id] = str(typ)
+        elif typ == "tool_search_call":
+            if not isinstance(call_id, str) or not call_id:
+                errors.append(f"items[{idx}].call_id must be non-empty string")
+                continue
+            tool_search_calls.add(call_id)
+        elif typ in {"function_call_output", "custom_tool_call_output"}:
+            if not isinstance(call_id, str) or not call_id:
+                errors.append(f"items[{idx}].call_id must be non-empty string")
+                continue
+            outputs[call_id] = str(typ)
+            expected = {"function_call_output": {"function_call", "local_shell_call"}, "custom_tool_call_output": {"custom_tool_call"}}[typ]
+            if calls.get(call_id) not in expected:
+                errors.append(f"items[{idx}].{typ} has no prior matching call_id={call_id!r}")
+        elif typ == "tool_search_output":
+            execution = item.get("execution")
+            if execution == "server" and not call_id:
+                continue
+            if not isinstance(call_id, str) or not call_id:
+                errors.append(f"items[{idx}].call_id must be non-empty string")
+                continue
+            tool_search_outputs.add(call_id)
+            if call_id not in tool_search_calls:
+                errors.append(f"items[{idx}].tool_search_output has no prior matching call_id={call_id!r}")
+    if require_outputs:
+        for call_id, typ in calls.items():
+            expected_output = "custom_tool_call_output" if typ == "custom_tool_call" else "function_call_output"
+            if outputs.get(call_id) != expected_output:
+                errors.append(f"{typ} call_id={call_id!r} is missing {expected_output}")
+        for call_id in tool_search_calls:
+            if call_id not in tool_search_outputs:
+                errors.append(f"tool_search_call call_id={call_id!r} is missing tool_search_output")
+    return errors
+
+
+def visible_reasoning_text(item: dict[str, Any]) -> str:
+    """Read visible reasoning only; encrypted payloads are never decoded.
+
+    Source exports use summary blocks, content blocks, or a direct text field.
+    Keep supplied sections in a stable order, including repeated text. JSON
+    object key order is not evidence of chronology and can change on storage.
+    """
+    parts: list[str] = []
+    for key in ("summary", "content", "text", "thinking"):
+        value = item.get(key)
+        values = value if isinstance(value, list) else [value]
+        for block in values:
+            text = block.get("text") if isinstance(block, dict) else block
+            if isinstance(text, str) and text.strip():
+                parts.append(text)
+    return "\n".join(parts)
+
+
+def codex_response_items_to_openai_messages(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    pending_reasoning: str | None = None
+    for item in items:
+        typ = item.get("type")
+
+        # Accumulate reasoning text from separate reasoning items so it can
+        # be merged into the following assistant message (Codex emits reasoning
+        # as a standalone response item before the assistant message).
+        if typ == "reasoning":
+            visible = visible_reasoning_text(item)
+            if visible:
+                pending_reasoning = "\n".join(filter(None, [pending_reasoning, visible]))
+            continue
+
+        if typ == "message":
+            role = item.get("role")
+            if role not in {"system", "user", "assistant", "developer"}:
+                continue
+            content = _content_to_text(item.get("content"))
+            if not content:
+                continue
+            if role != "assistant" and pending_reasoning:
+                messages.append({"role": "assistant", "content": "", "reasoning_content": pending_reasoning})
+                pending_reasoning = None
+            msg: dict[str, Any] = {"role": role, "content": content}
+            if role == "assistant" and pending_reasoning:
+                msg["reasoning_content"] = pending_reasoning
+                pending_reasoning = None
+            messages.append(msg)
+            continue
+
+        if typ in {"function_call", "custom_tool_call"}:
+            name = item.get("name")
+            namespace = item.get("namespace")
+            if isinstance(namespace, str) and namespace:
+                name = f"{namespace}__{name}"
+            call_id = item.get("call_id")
+            if not isinstance(name, str) or not isinstance(call_id, str):
+                pending_reasoning = None
+                continue
+            if typ == "function_call":
+                arguments = item.get("arguments")
+            else:
+                arguments = {"input": item.get("input", "")}
+            content = ""
+            if pending_reasoning:
+                content = f"<reasoning>\n{pending_reasoning}\n</reasoning>"
+                pending_reasoning = None
+            msg = {
+                "role": "assistant",
+                "content": content,
+                "tool_calls": [_normalized_tool_call(name, arguments, call_id)],
+            }
+            messages.append(msg)
+            continue
+
+        if typ in {"function_call_output", "custom_tool_call_output"}:
+            call_id = item.get("call_id")
+            if not isinstance(call_id, str):
+                continue
+            msg = {"role": "tool", "tool_call_id": call_id, "content": _tool_result_to_text(item.get("output", ""))}
+            # Preserve status metadata (e.g. "error") from Codex outputs
+            # so downstream consumers can distinguish error from success.
+            status = item.get("status")
+            if isinstance(status, str) and status:
+                msg["status"] = status
+            messages.append(msg)
+            continue
+
+    if pending_reasoning:
+        messages.append({"role": "assistant", "content": "", "reasoning_content": pending_reasoning})
+    return messages
+
+
+def _extract_tool_definitions_from_codex_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collect source schemas without inventing equivalent target schemas."""
+    seen: set[str] = set()
+    tools: list[dict[str, Any]] = []
+    for item in items:
+        if item.get("type") != "tool_search_output":
+            continue
+        for raw_tool in item.get("tools", []):
+            normalized = normalize_tool_schema(raw_tool)
+            if normalized is None:
+                continue
+            name = normalized["function"]["name"]
+            if name not in seen:
+                seen.add(name)
+                tools.append(normalized)
+    return tools
+
+
 def normalize_messages(messages: Any) -> list[dict[str, Any]]:
     if isinstance(messages, str):
         try:
@@ -457,6 +849,8 @@ def normalize_messages(messages: Any) -> list[dict[str, Any]]:
             return []
     if not isinstance(messages, list):
         return []
+    if looks_like_codex_response_items(messages):
+        return codex_response_items_to_openai_messages(normalize_codex_response_items(messages))
     normalized: list[dict[str, Any]] = []
     for message in messages:
         if not isinstance(message, dict):
@@ -470,8 +864,8 @@ def normalize_messages(messages: Any) -> list[dict[str, Any]]:
             role = "user"
         elif role in {"ai", "bot"}:
             role = "assistant"
-        if role not in {"system", "user", "assistant", "tool"}:
-            role = "user" if not normalized else "assistant"
+        # Unknown roles remain visible for the canonical fidelity audit; do
+        # not guess who said something based on its position in the list.
         if "content" in message:
             raw_content = message.get("content")
         elif "parts" in message:
@@ -480,7 +874,7 @@ def normalize_messages(messages: Any) -> list[dict[str, Any]]:
             raw_content = message.get("value")
         else:
             raw_content = message.get("text")
-        content = _content_to_text(raw_content)
+        content = _tool_result_to_text(raw_content) if role == "tool" else _content_to_text(raw_content)
         out: dict[str, Any] = {"role": role, "content": content}
         tool_calls = message.get("tool_calls")
         if tool_calls is None:
@@ -500,14 +894,14 @@ def normalize_messages(messages: Any) -> list[dict[str, Any]]:
                 out["tool_calls"] = normalized_tool_calls
         tool_call_id = message.get("tool_call_id")
         if isinstance(tool_call_id, str):
-            out["tool_call_id"] = tool_call_id
+            out["tool_call_id"] = _codex_call_id(tool_call_id)
+        for key in ("status", "is_error", "reasoning_content"):
+            if key in message:
+                out[key] = message[key]
         name = message.get("name")
         if isinstance(name, str):
             out["name"] = name
-        is_error = message.get("is_error")
-        if is_error:
-            out["is_error"] = True
-        if content or out.get("tool_calls"):
+        if content or out.get("tool_calls") or role == "tool" or out.get("reasoning_content"):
             normalized.append(out)
     return normalized
 
@@ -532,16 +926,12 @@ def _extract_mcp_jsonrpc_call(call: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(name, str) or not name.strip():
         return None
     arguments = params.get("arguments", {})
-    if not isinstance(arguments, str):
-        arguments = json.dumps(arguments, ensure_ascii=False)
     call_id = call.get("id") or params.get("id") or ""
     if not isinstance(call_id, str) or not call_id.strip():
-        call_id = f"mcp_jsonrpc_{hash(json.dumps(call, sort_keys=True, ensure_ascii=False)) & 0xFFFFFFFF:08x}"
-    return {
-        "id": str(call_id),
-        "type": "function",
-        "function": {"name": name.strip(), "arguments": arguments},
-    }
+        call_id = "mcp_jsonrpc_" + hashlib.sha256(
+            json.dumps(call, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
+    return _normalized_tool_call(name, arguments, str(call_id))
 
 
 def _extract_codex_custom_tool_call(call: dict[str, Any]) -> dict[str, Any] | None:
@@ -558,24 +948,16 @@ def _extract_codex_custom_tool_call(call: dict[str, Any]) -> dict[str, Any] | No
     if not isinstance(name, str) or not name.strip():
         return None
     if typ == "custom_tool_call":
-        arguments = call.get("input", {})
-        if not isinstance(arguments, str):
-            arguments = json.dumps(arguments, ensure_ascii=False)
+        arguments = {"input": call.get("input", "")}
         call_id = call.get("call_id") or call.get("id") or ""
     elif typ == "function_call":
         arguments = call.get("arguments", "{}")
-        if not isinstance(arguments, str):
-            arguments = json.dumps(arguments, ensure_ascii=False)
         call_id = call.get("call_id") or call.get("id") or ""
     else:
         return None
     if not isinstance(call_id, str) or not call_id.strip():
-        call_id = f"call_{abs(hash(name)) & 0xFFFFFFFF:08x}"
-    return {
-        "id": str(call_id),
-        "type": "function",
-        "function": {"name": name.strip(), "arguments": arguments},
-    }
+        call_id = "call_" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+    return _normalized_tool_call(name, arguments, str(call_id))
 
 
 def normalize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
@@ -607,17 +989,39 @@ def normalize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
         if not isinstance(name, str) or not name.strip():
             continue
         arguments = function.get("arguments", function.get("input", call.get("arguments", call.get("input", {}))))
-        if not isinstance(arguments, str):
-            arguments = json.dumps(arguments, ensure_ascii=False)
-        call_id = call.get("id") or call.get("tool_call_id") or f"call_{idx}"
-        normalized.append(
-            {
-                "id": str(call_id),
-                "type": "function",
-                "function": {"name": name.strip(), "arguments": arguments},
-            }
-        )
+        call_id = _codex_call_id(call.get("id") or call.get("tool_call_id") or f"call_{idx}")
+        normalized_call = _normalized_tool_call(name, arguments, call_id)
+        if isinstance(call.get("translation"), dict):
+            normalized_call["translation"] = dict(call["translation"])
+        normalized.append(normalized_call)
     return normalized
+
+
+def _homogenize_tool_call(name: str, arguments: Any) -> tuple[str, Any, str]:
+    """Compatibility projection of conditional Layer 1 translation."""
+    translated = translate_tool_call(name, arguments)
+    return translated.name, translated.arguments, translated.type_hint
+
+
+def _normalized_tool_call(name: str, arguments: Any, call_id: str) -> dict[str, Any]:
+    translated = translate_tool_call(name, arguments)
+    call = {
+        "id": str(call_id),
+        "type": "function",
+        "function": {
+            "name": _ornith_safe_name(translated.name, fallback="tool"),
+            "arguments": _ornith_arguments_json(translated.arguments),
+        },
+    }
+    if translated.status != "native":
+        call["translation"] = translated.audit(name, arguments)
+    if call["function"]["name"] != translated.name or (
+        isinstance(translated.arguments, dict)
+        and json.loads(call["function"]["arguments"]) != translated.arguments
+    ):
+        call["translation"] = {**translated.audit(name, arguments), "status": "deferred",
+                               "reason": "XML name/argument sanitization requires target schema reconciliation"}
+    return call
 
 
 def normalize_tools(tools: Any) -> list[dict[str, Any]]:
@@ -659,6 +1063,44 @@ def _maybe_json_mapping(value: Any) -> dict[str, Any] | None:
     return None
 
 
+ORNITH_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$")
+
+
+def _ornith_safe_name(value: Any, *, fallback: str) -> str:
+    """Translate arbitrary source tool/parameter names into Ornith XML-safe names."""
+    text = str(value or "").strip()
+    text = re.sub(r"[^A-Za-z0-9_.:-]+", "_", text).lstrip(".:-").rstrip("_.:-")
+    # Collapse runs of 3+ underscores only; preserve __ as a namespace
+    # separator (e.g. mcp__ghidra_mcp__list_programs).
+    text = re.sub(r"_{3,}", "_", text)
+    if not text or not re.match(r"^[A-Za-z_]", text):
+        text = f"{fallback}_{text}" if text else fallback
+    return text[:128]
+
+
+def _ornith_safe_argument_mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            parsed: Any = json.loads(value) if value.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {"input": value}
+    else:
+        parsed = value
+    if not isinstance(parsed, dict):
+        parsed = {"value": parsed}
+    out: dict[str, Any] = {}
+    for idx, (key, arg_value) in enumerate(parsed.items()):
+        safe_key = _ornith_safe_name(key, fallback=f"arg_{idx}")
+        if safe_key in out:
+            safe_key = _ornith_safe_name(f"{safe_key}_{idx}", fallback=f"arg_{idx}")
+        out[safe_key] = arg_value
+    return out
+
+
+def _ornith_arguments_json(value: Any) -> str:
+    return json.dumps(_ornith_safe_argument_mapping(value), ensure_ascii=False)
+
+
 def _object_schema(value: Any) -> dict[str, Any]:
     parsed = _maybe_json_mapping(value)
     if parsed is None:
@@ -674,13 +1116,39 @@ def _object_schema(value: Any) -> dict[str, Any]:
     return {"type": "object", "properties": parsed}
 
 
+def _ornith_safe_object_schema(value: Any) -> dict[str, Any]:
+    schema = dict(_object_schema(value))
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        remap: dict[str, str] = {}
+        safe_properties: dict[str, Any] = {}
+        for idx, (name, prop_schema) in enumerate(properties.items()):
+            safe_name = _ornith_safe_name(name, fallback=f"arg_{idx}")
+            if safe_name in safe_properties:
+                safe_name = _ornith_safe_name(f"{safe_name}_{idx}", fallback=f"arg_{idx}")
+            remap[str(name)] = safe_name
+            safe_properties[safe_name] = prop_schema
+        schema["properties"] = safe_properties
+        required = schema.get("required")
+        if isinstance(required, list):
+            schema["required"] = [
+                remap.get(str(name), _ornith_safe_name(name, fallback="arg"))
+                for name in required
+                if isinstance(name, str)
+            ]
+    return schema
+
+
 def normalize_tool_schema(tool: Any) -> dict[str, Any] | None:
     if not isinstance(tool, dict):
         return None
     if tool.get("type") == "function":
         function = _maybe_json_mapping(tool.get("function"))
         if function is None:
-            return None
+            # Flat format: tool dict is the function (MCP tool_search_output
+            # namespace flattening produces {"type": "function", "name": ...}
+            # without a nested "function" wrapper).
+            function = tool
     else:
         function = tool
 
@@ -698,9 +1166,9 @@ def normalize_tool_schema(tool: Any) -> dict[str, Any] | None:
     return {
         "type": "function",
         "function": {
-            "name": name.strip(),
+            "name": _ornith_safe_name(name, fallback="tool"),
             "description": description,
-            "parameters": _object_schema(parameters),
+            "parameters": _ornith_safe_object_schema(parameters),
         },
     }
 
@@ -714,24 +1182,18 @@ def _tool_result_to_text(value: Any) -> str:
     if isinstance(value, str):
         return value
     if isinstance(value, list):
-        # MCP content blocks: extract text from [{type: "text", text: "..."}, ...]
+        # Flatten only plain text blocks. Mixed results and resource metadata
+        # must survive together; extracting just their text drops evidence.
         text_parts: list[str] = []
         for item in value:
-            if isinstance(item, str) and item.strip():
-                text_parts.append(item.strip())
-            elif isinstance(item, dict):
-                if item.get("type") == "text" and isinstance(item.get("text"), str):
-                    text_parts.append(item["text"].strip())
-                elif item.get("type") == "resource" and isinstance(item.get("resource"), dict):
-                    resource = item["resource"]
-                    if isinstance(resource.get("text"), str):
-                        text_parts.append(resource["text"].strip())
-                    elif isinstance(resource.get("blob"), str):
-                        text_parts.append(f"[resource blob: {len(resource['blob'])} bytes]")
-                elif isinstance(item.get("text"), str):
-                    text_parts.append(item["text"].strip())
-        if text_parts:
-            return "\n\n".join(part for part in text_parts if part)
+            if isinstance(item, str):
+                text_parts.append(item)
+            elif (isinstance(item, dict) and set(item) == {"type", "text"}
+                  and item.get("type") == "text" and isinstance(item.get("text"), str)):
+                text_parts.append(item["text"])
+            else:
+                return json.dumps(value, ensure_ascii=False)
+        return "\n\n".join(text_parts)
     return json.dumps(value, ensure_ascii=False)
 
 
@@ -740,7 +1202,7 @@ def validate_openai_tool_messages(messages: list[dict[str, Any]]) -> list[str]:
     seen_tool_calls: set[str] = set()
     for msg_idx, message in enumerate(messages):
         role = message.get("role")
-        if role not in {"system", "user", "assistant", "tool"}:
+        if role not in {"system", "developer", "user", "assistant", "tool"}:
             errors.append(f"messages[{msg_idx}].role={role!r}")
             continue
         if not isinstance(message.get("content", ""), str):
@@ -802,6 +1264,50 @@ def validate_openai_tools(tools: list[dict[str, Any]] | None) -> list[str]:
     return errors
 
 
+def validate_ornith_tool_messages(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> list[str]:
+    errors = validate_openai_tool_messages(messages)
+    for msg_idx, message in enumerate(messages):
+        for call_idx, call in enumerate(message.get("tool_calls") or []):
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function")
+            if not isinstance(function, dict):
+                continue
+            name = function.get("name")
+            if not isinstance(name, str) or ORNITH_NAME_RE.fullmatch(name) is None:
+                errors.append(f"messages[{msg_idx}].tool_calls[{call_idx}].function.name is not Ornith-safe")
+            arguments = function.get("arguments")
+            if not isinstance(arguments, str):
+                continue
+            try:
+                parsed = json.loads(arguments) if arguments.strip() else {}
+            except json.JSONDecodeError:
+                errors.append(f"messages[{msg_idx}].tool_calls[{call_idx}].function.arguments is not JSON")
+                continue
+            if not isinstance(parsed, dict):
+                errors.append(f"messages[{msg_idx}].tool_calls[{call_idx}].function.arguments must decode to object")
+                continue
+            for key in parsed:
+                if not isinstance(key, str) or ORNITH_NAME_RE.fullmatch(key) is None:
+                    errors.append(f"messages[{msg_idx}].tool_calls[{call_idx}].function.arguments key {key!r} is not Ornith-safe")
+    for tool_idx, tool in enumerate(tools or []):
+        if not isinstance(tool, dict):
+            continue
+        function = tool.get("function")
+        if not isinstance(function, dict):
+            continue
+        name = function.get("name")
+        if not isinstance(name, str) or ORNITH_NAME_RE.fullmatch(name) is None:
+            errors.append(f"tools[{tool_idx}].function.name is not Ornith-safe")
+        parameters = function.get("parameters")
+        properties = parameters.get("properties") if isinstance(parameters, dict) else None
+        if isinstance(properties, dict):
+            for key in properties:
+                if not isinstance(key, str) or ORNITH_NAME_RE.fullmatch(key) is None:
+                    errors.append(f"tools[{tool_idx}].function.parameters.properties key {key!r} is not Ornith-safe")
+    return errors
+
+
 def open_tool_call_ids(messages: list[dict[str, Any]]) -> set[str]:
     open_ids: set[str] = set()
     for message in messages:
@@ -851,23 +1357,25 @@ def messages_for_chat_template(messages: list[dict[str, Any]]) -> list[dict[str,
     out: list[dict[str, Any]] = []
     for message in messages:
         copied = dict(message)
+        # Map developer role to system for models/tokenizers that don't
+        # support the OpenAI developer role natively.
+        if copied.get("role") == "developer":
+            copied["role"] = "system"
         tool_calls = []
         for call in copied.get("tool_calls") or []:
             if not isinstance(call, dict):
                 continue
             copied_call = dict(call)
+            copied_call.pop("translation", None)
             function = copied_call.get("function")
             if isinstance(function, dict):
                 copied_function = dict(function)
                 arguments = copied_function.get("arguments")
                 if isinstance(arguments, str):
-                    try:
-                        parsed = json.loads(arguments) if arguments.strip() else {}
-                    except json.JSONDecodeError:
-                        parsed = {"arguments": arguments}
-                    if not isinstance(parsed, dict):
-                        parsed = {"value": parsed}
-                    copied_function["arguments"] = parsed
+                    copied_function["arguments"] = _ornith_safe_argument_mapping(arguments)
+                else:
+                    copied_function["arguments"] = _ornith_safe_argument_mapping(arguments)
+                copied_function["name"] = _ornith_safe_name(copied_function.get("name"), fallback="tool")
                 copied_call["function"] = copied_function
             tool_calls.append(copied_call)
         if tool_calls:
@@ -896,35 +1404,50 @@ def render_qwen_xml_tool_messages(messages: list[dict[str, Any]]) -> str:
     """Render standalone OpenAI history chunks in the tokenizer's Qwen XML style."""
     rendered: list[str] = []
     in_tool_group = False
+    pending_calls: list[str] = []
     for message in messages_for_chat_template(messages):
         role = message.get("role")
-        content = _template_content_to_text(message.get("content")).strip()
+        if role not in {"system", "developer", "user", "assistant", "tool"}:
+            raise ValueError(f"Qwen renderer cannot represent message role {role!r}")
+        content = _template_content_to_text(message.get("content"))
         if role != "tool" and in_tool_group:
             rendered.append("<|im_end|>\n")
             in_tool_group = False
-        if role == "system":
+        if role == "system" or role == "developer":
             rendered.append(f"<|im_start|>system\n{content}<|im_end|>\n")
         elif role == "user":
             rendered.append(f"<|im_start|>user\n{content}<|im_end|>\n")
         elif role == "assistant":
-            rendered.append(f"<|im_start|>assistant\n<think>\n\n</think>\n\n{content}")
+            reasoning = message.get("reasoning_content", "")
+            if not isinstance(reasoning, str):
+                raise ValueError("Qwen reasoning_content must be text")
+            rendered.append(f"<|im_start|>assistant\n<think>\n{reasoning}\n</think>\n\n{content}")
             for call in message.get("tool_calls") or []:
                 if not isinstance(call, dict):
                     continue
                 function = call.get("function")
                 if not isinstance(function, dict):
                     continue
-                name = str(function.get("name") or "tool")
+                call_id = call.get("id")
+                if not isinstance(call_id, str) or not call_id or call_id in pending_calls:
+                    raise ValueError("Qwen renderer requires unique tool call IDs")
+                pending_calls.append(call_id)
+                name = _ornith_safe_name(function.get("name"), fallback="tool")
                 rendered.append(f"\n<tool_call>\n<function={name}>\n")
                 arguments = function.get("arguments")
                 if isinstance(arguments, dict):
-                    for arg_name, arg_value in arguments.items():
+                    for arg_name, arg_value in _ornith_safe_argument_mapping(arguments).items():
                         rendered.append(f"<parameter={arg_name}>\n")
                         rendered.append(arg_value if isinstance(arg_value, str) else json.dumps(arg_value, ensure_ascii=False))
                         rendered.append("\n</parameter>\n")
                 rendered.append("</function>\n</tool_call>")
             rendered.append("<|im_end|>\n")
         elif role == "tool":
+            # This format omits IDs. Only ordered responses preserve identity;
+            # rendering out-of-order or orphan results would misattribute them.
+            if not pending_calls or message.get("tool_call_id") != pending_calls[0]:
+                raise ValueError("Qwen renderer cannot preserve orphan or out-of-order tool result identity")
+            pending_calls.pop(0)
             if not in_tool_group:
                 rendered.append("<|im_start|>user")
                 in_tool_group = True
@@ -941,8 +1464,8 @@ def claude_row_to_openai_messages(row: dict[str, Any], *, row_index: int = 0) ->
     if not isinstance(message, dict):
         return []
     role = str(message.get("role") or row.get("type") or "").strip().lower()
-    if role not in {"system", "user", "assistant", "tool"}:
-        role = "assistant" if role == "assistant_message" else "user"
+    if role == "assistant_message":
+        role = "assistant"
     content = message.get("content")
     if isinstance(content, str):
         text = content.strip()
@@ -965,33 +1488,25 @@ def claude_row_to_openai_messages(row: dict[str, Any], *, row_index: int = 0) ->
             if item["text"].strip():
                 text_parts.append(item["text"].strip())
         elif typ == "thinking":
-            text_parts.append("<thinking>")
+            thinking = item.get("thinking", "")
+            text_parts.append(f"<thinking>\n{thinking}\n</thinking>")
         elif typ in {"tool_use", "tool_call"}:
             function = item.get("function")
             function_name = function.get("name") if isinstance(function, dict) else None
             name = item.get("name") or function_name or "tool"
             arguments = item.get("input") if "input" in item else item.get("arguments", {})
-            if not isinstance(arguments, str):
-                arguments = json.dumps(arguments, ensure_ascii=False)
-            call_id = item.get("id") or item.get("tool_call_id") or f"call_{row_index}_{item_idx}"
-            tool_calls.append(
-                {
-                    "id": str(call_id),
-                    "type": "function",
-                    "function": {"name": str(name), "arguments": arguments},
-                }
-            )
+            call_id = _codex_call_id(item.get("id") or item.get("tool_call_id") or f"call_{row_index}_{item_idx}")
+            tool_calls.append(_normalized_tool_call(name, arguments, call_id))
         elif typ in {"tool_result", "tool_response"}:
-            call_id = item.get("tool_use_id") or item.get("tool_call_id") or item.get("id") or f"call_{row_index}_{item_idx}"
+            call_id = _codex_call_id(item.get("tool_use_id") or item.get("tool_call_id") or item.get("id") or f"call_{row_index}_{item_idx}")
             result = item.get("content") if "content" in item else item.get("result", "")
             tool_msg: dict[str, Any] = {
                 "role": "tool",
                 "tool_call_id": str(call_id),
                 "content": _tool_result_to_text(result),
             }
-            if item.get("is_error"):
-                tool_msg["is_error"] = True
-                text_parts.append("[tool_error]")
+            if "is_error" in item:
+                tool_msg["is_error"] = item["is_error"]
             out.append(tool_msg)
         elif isinstance(item.get("content"), str) and item["content"].strip():
             text_parts.append(item["content"].strip())
@@ -1128,7 +1643,7 @@ def _parse_hermes_tool_call_block(block: str, call_idx: int) -> dict[str, Any] |
     return {
         "id": f"call_{call_idx}",
         "type": "function",
-        "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+        "function": {"name": _ornith_safe_name(name, fallback="tool"), "arguments": _ornith_arguments_json(arguments)},
     }
 
 
@@ -1144,7 +1659,7 @@ def _normalize_sharegpt_messages(conversations: list[Any]) -> list[dict[str, Any
             continue
         from_role = str(item.get("from") or item.get("role") or "").strip().lower()
         role = {"human": "user", "gpt": "assistant", "tool": "tool"}.get(from_role, from_role)
-        if role not in {"system", "user", "assistant", "tool"}:
+        if role not in {"system", "developer", "user", "assistant", "tool"}:
             role = "user" if not messages else "assistant"
 
         tool_responses = re.findall(r"<tool_response>\s*(.*?)\s*</tool_response>", value, flags=re.DOTALL)
@@ -1208,6 +1723,89 @@ def _normalize_otel_spans(spans: list[Any]) -> list[dict[str, Any]]:
 
 
 def extract_magpie_example(row: dict[str, Any], text_field: str | None = None) -> MagpieExample:
+    if isinstance(row.get("codex_events"), list):
+        items = []
+        for event in row["codex_events"]:
+            if event.get("type") != "response_item":
+                continue
+            payload = event.get("payload")
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+            if isinstance(payload, dict):
+                items.append(payload)
+        return extract_magpie_example({"response_items": items, "tools": row.get("tools")})
+
+    if isinstance(row.get("context"), str) and isinstance(row.get("response"), str):
+        thinking = row.get("thinking")
+        assistant = {"role": "assistant", "content": row["response"]}
+        if isinstance(thinking, str) and thinking:
+            assistant["reasoning_content"] = thinking
+        return MagpieExample(messages=[{"role": "user", "content": row["context"]}, assistant],
+                             processor="fable_pool")
+
+    if isinstance(row.get("opencode_messages"), list):
+        converted: list[dict[str, Any]] = []
+        for entry in row["opencode_messages"]:
+            message = entry.get("message", {})
+            role = message.get("role")
+            if role not in {"user", "assistant"}:
+                continue
+            blocks = []
+            entry_start = len(converted)
+            for part in entry.get("parts", []):
+                typ = part.get("type")
+                if typ == "text":
+                    blocks.append({"type": "text", "text": part.get("text", "")})
+                elif typ == "reasoning":
+                    blocks.append({"type": "thinking", "thinking": part.get("text", "")})
+                elif typ == "tool":
+                    state = part.get("state") or {}
+                    call_id = part.get("callID") or part.get("id") or _stable_call_id("call", part)
+                    blocks.append({"type": "tool_use", "id": call_id,
+                                   "name": part.get("tool"), "input": state.get("input", {})})
+                    # A stored assistant message can contain many sequential
+                    # actions. Keep each observation before the next action or
+                    # reasoning block rather than grouping all results last.
+                    converted.extend(claude_row_to_openai_messages(
+                        {"message": {"role": role, "content": blocks}}, row_index=len(converted)))
+                    blocks = []
+                    if "output" in state or "error" in state:
+                        converted.append({"role": "tool", "tool_call_id": _codex_call_id(call_id),
+                                        "content": _tool_result_to_text(state.get("output", state.get("error"))),
+                                        "status": state.get("status", ""),
+                                        "is_error": state.get("status") == "error"})
+            if not blocks and len(converted) == entry_start and isinstance(message.get("content"), str):
+                blocks.append({"type": "text", "text": message["content"]})
+            converted.extend(claude_row_to_openai_messages({"message": {"role": role, "content": blocks}}, row_index=len(converted)))
+        return MagpieExample(messages=normalize_messages(converted), processor="opencode_parts")
+
+    codex_source = None
+    for key in ("response_items", "items", "input"):
+        candidate = row.get(key)
+        if looks_like_codex_response_items(candidate):
+            codex_source = candidate
+            break
+    if codex_source is not None:
+        codex_items = normalize_codex_response_items(codex_source)
+        codex_errors = validate_codex_response_items(codex_items)
+        codex_messages = codex_response_items_to_openai_messages(codex_items)
+        if codex_messages:
+            codex_tools = _extract_tool_definitions_from_codex_items(codex_items)
+            return MagpieExample(
+                messages=codex_messages,
+                tools=codex_tools or None,
+                processor="codex_response_items",
+                metadata={
+                    "codex_response_item_count": len(codex_items),
+                    "codex_response_item_errors": codex_errors,
+                    "message_count": len(codex_messages),
+                    "tool_count": count_message_tool_calls(codex_messages),
+                },
+            )
+
     messages = normalize_messages(row.get("messages") or row.get("conversation"))
     tools = normalize_tools(row.get("tools") or row.get("functions") or row.get("available_tools"))
     if messages:
@@ -1266,6 +1864,46 @@ def extract_magpie_example(row: dict[str, Any], text_field: str | None = None) -
                 processor="exgentic_otel",
                 metadata={"message_count": len(otel_messages), "tool_count": len(tools), "span_count": len(spans)},
             )
+
+    # Claude trace segment format (from fable5.py ClaudeTraceScanner)
+    source_path = row.get("source_path") or row.get("source_file")
+    start_line = row.get("start_line")
+    end_line = row.get("end_line")
+    if source_path and start_line is not None and end_line is not None:
+        try:
+            with open(source_path) as _sf:
+                _seg_lines = _sf.read().splitlines()[start_line:end_line]
+            _seg_msgs = []
+            for _sl in _seg_lines:
+                try:
+                    _sj = json.loads(_sl)
+                except:
+                    continue
+                if _sj.get("type") == "user":
+                    _md = _sj.get("message", {})
+                    _ct = _md.get("content", "")
+                    if isinstance(_ct, str) and _ct.strip():
+                        _seg_msgs.append({"role": "user", "content": _ct.strip()})
+                    elif isinstance(_ct, list):
+                        _seg_msgs.append({"role": "user", "content": _ct})
+                elif _sj.get("type") == "assistant":
+                    _md = _sj.get("message", {})
+                    _content_blocks = _md.get("content", [])
+                    if isinstance(_content_blocks, list):
+                        _seg_msgs.append({"role": "assistant", "content": _content_blocks})
+                    elif isinstance(_content_blocks, str) and _content_blocks.strip():
+                        _seg_msgs.append({"role": "assistant", "content": [{"type": "text", "text": _content_blocks}]})
+            if _seg_msgs:
+                _normalized = normalize_messages(_seg_msgs)
+                if _normalized:
+                    return MagpieExample(
+                        messages=_normalized,
+                        tools=normalize_tools(row.get("tools") or row.get("available_tools")),
+                        processor="claude_trace_segment",
+                        metadata={"message_count": len(_normalized), "source_path": source_path},
+                    )
+        except Exception:
+            pass
 
     events = row.get("events")
     if isinstance(events, list):
@@ -1865,7 +2503,14 @@ def tokenize_magpie_example(
     source: MagpieSource,
     original_id: str,
     max_seq_len: int | None,
+    anonymize: bool = False,
+    allow_lossy_tool_fallback: bool = False,
 ) -> dict[str, Any] | None:
+    if anonymize and example.messages:
+        from dataclasses import replace
+        from stratum.data.anonymize import anonymize_messages
+
+        example = replace(example, messages=anonymize_messages(example.messages))
     rendered = render_example_for_hash(example)
     if not rendered:
         return None
@@ -1875,6 +2520,13 @@ def tokenize_magpie_example(
         tool_definition_count = len(example.tools or [])
         message_tool_call_count = count_message_tool_calls(example.messages)
         tool_count = tool_definition_count + message_tool_call_count
+        has_tool_history = bool(tool_count or any(m.get("role") == "tool" for m in example.messages))
+        ornith_tool_errors = validate_ornith_tool_messages(example.messages, example.tools)
+        if ornith_tool_errors:
+            raise RuntimeError(
+                f"{source.name}:{original_id}: invalid Ornith tool-call shape after normalization: "
+                f"{ornith_tool_errors[:8]}"
+            )
         tool_count_rendered = tool_count
         tool_template_error: str | None = None
         try:
@@ -1885,11 +2537,25 @@ def tokenize_magpie_example(
                 add_generation_prompt=False,
                 truncation=False,
             )
+            visible_reasoning = [m["reasoning_content"] for m in example.messages
+                                 if isinstance(m.get("reasoning_content"), str) and m["reasoning_content"]]
+            if visible_reasoning:
+                # Successful tokenization alone cannot prove the template used
+                # reasoning_content. Several templates silently ignore it.
+                try:
+                    preview = tokenizer.apply_chat_template(
+                        messages_for_chat_template(example.messages), tools=example.tools,
+                        tokenize=False, add_generation_prompt=False, truncation=False,
+                    )
+                except Exception as preview_exc:
+                    raise RuntimeError(f"{source.name}:{original_id}: cannot verify visible reasoning in chat template") from preview_exc
+                if not isinstance(preview, str) or any(text not in preview for text in visible_reasoning):
+                    raise RuntimeError(f"{source.name}:{original_id}: chat template omitted visible reasoning; refusing lossy tokenization")
         except Exception as exc:
             if not isinstance(exc, template_errors) and exc.__class__.__name__ != "TemplateError":
                 raise
             tool_template_error = str(exc)[:300]
-            if tool_count and "No user query found in messages." in tool_template_error:
+            if has_tool_history and not example.tools and "No user query found in messages." in tool_template_error:
                 text = render_qwen_xml_tool_messages(example.messages)
                 encoded = tokenizer(text, add_special_tokens=False, truncation=False, max_length=None)
                 ids = list(encoded["input_ids"])
@@ -1926,6 +2592,12 @@ def tokenize_magpie_example(
                         **metadata,
                     },
                 }
+            if has_tool_history and not allow_lossy_tool_fallback:
+                raise RuntimeError(
+                    f"{source.name}:{original_id}: chat template rejected tool history; "
+                    "refusing to strip actions or schemas. "
+                    f"Original error: {tool_template_error}"
+                ) from exc
             if tool_count:
                 tool_count_rendered = 0
             stripped_messages = strip_message_tool_fields(example.messages)
@@ -2217,6 +2889,7 @@ def build_local_source_rows(
     max_seq_len: int | None,
     seed: int,
     require_tokenizer_for_text: bool = True,
+    anonymize: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     path = Path(source.path)
     if not path.exists():
@@ -2344,6 +3017,7 @@ def build_local_source_rows(
                     source=source,
                     original_id=original_id,
                     max_seq_len=max_seq_len,
+                    anonymize=anonymize,
                 )
                 if tokenizer is not None
                 else None
@@ -2383,6 +3057,7 @@ def build_local_source_rows(
                     source=source,
                     original_id=original_id,
                     max_seq_len=max_seq_len,
+                    anonymize=anonymize,
                 )
                 if tokenizer is not None
                 else None
@@ -2410,6 +3085,7 @@ def build_local_source_rows(
                             source=source,
                             original_id=original_id,
                             max_seq_len=max_seq_len,
+                            anonymize=anonymize,
                         )
                         if tokenizer is not None
                         else None
@@ -2442,6 +3118,7 @@ def build_hf_source_rows(
     seed: int,
     max_scan_rows: int | None,
     shuffle_buffer_size: int,
+    anonymize: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     try:
         from datasets import load_dataset
@@ -2511,6 +3188,7 @@ def build_hf_source_rows(
             source=source,
             original_id=original_id,
             max_seq_len=max_seq_len,
+            anonymize=anonymize,
         )
         if norm is None:
             skipped_rows += 1

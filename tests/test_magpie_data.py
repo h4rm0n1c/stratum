@@ -3,25 +3,41 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from stratum.data.magpie import (
     DEFAULT_SOURCES,
     MAGPIE_COUNTS,
+    TOOL_NAME_MAP,
     MagpieExample,
     MagpieSource,
     build_local_source_rows,
     claude_events_to_openai_messages,
+    codex_response_items_to_openai_messages,
     extract_text,
     extract_magpie_example,
     iter_claude_trace_texts,
+    normalize_codex_response_items,
     normalize_tools,
     normalize_messages,
+    render_qwen_xml_tool_messages,
     render_raw_fable_pool_row,
     should_skip_hf_row,
     split_tokenized_row,
     summarize_labels_file,
     tokenize_magpie_example,
+    validate_codex_response_items,
+    validate_ornith_tool_messages,
     write_jsonl,
 )
+
+
+def _chat_projection(messages):
+    """Compare the chat projection independently of its translation audit."""
+    return [{**message, **({"tool_calls": [
+        {key: value for key, value in call.items() if key != "translation"}
+        for call in message["tool_calls"]
+    ]} if "tool_calls" in message else {})} for message in messages]
 
 
 class FakeTokenizer:
@@ -312,7 +328,7 @@ def test_extract_magpie_example_normalizes_open_swe_trajectory():
     )
 
     assert example.processor == "open_swe_trajectory"
-    assert example.messages == [
+    assert _chat_projection(example.messages) == [
         {"role": "user", "content": "fix the parser"},
         {
             "role": "assistant",
@@ -321,7 +337,7 @@ def test_extract_magpie_example_normalizes_open_swe_trajectory():
                 {
                     "id": "call_0",
                     "type": "function",
-                    "function": {"name": "Read", "arguments": '{"file_path": "parser.py"}'},
+                    "function": {"name": "exec_command", "arguments": '{"cmd": "cat -- parser.py"}'},
                 }
             ],
         },
@@ -350,7 +366,7 @@ def test_extract_magpie_example_normalizes_hermes_sharegpt_tool_blocks():
     )
 
     assert example.processor == "hermes_sharegpt"
-    assert example.messages == [
+    assert _chat_projection(example.messages) == [
         {"role": "user", "content": "inspect parser.py"},
         {
             "role": "assistant",
@@ -359,7 +375,7 @@ def test_extract_magpie_example_normalizes_hermes_sharegpt_tool_blocks():
                 {
                     "id": "call_0",
                     "type": "function",
-                    "function": {"name": "Read", "arguments": '{"file_path": "parser.py"}'},
+                    "function": {"name": "exec_command", "arguments": '{"cmd": "cat -- parser.py"}'},
                 }
             ],
         },
@@ -449,7 +465,7 @@ def test_extract_magpie_example_normalizes_messages_json_rows():
     )
 
     assert example.processor == "messages_json"
-    assert example.messages == [
+    assert _chat_projection(example.messages) == [
         {"role": "user", "content": "fix issue"},
         {
             "role": "assistant",
@@ -458,7 +474,7 @@ def test_extract_magpie_example_normalizes_messages_json_rows():
                 {
                     "id": "call_0",
                     "type": "function",
-                    "function": {"name": "Read", "arguments": '{"file_path": "src/app.py"}'},
+                    "function": {"name": "exec_command", "arguments": '{"cmd": "cat -- src/app.py"}'},
                 }
             ],
         },
@@ -555,7 +571,7 @@ def test_normalize_messages_repairs_tool_calls():
         ]
     )
 
-    assert messages == [
+    assert _chat_projection(messages) == [
         {
             "role": "assistant",
             "content": "reading",
@@ -563,11 +579,596 @@ def test_normalize_messages_repairs_tool_calls():
                 {
                     "id": "call_0",
                     "type": "function",
-                    "function": {"name": "Read", "arguments": '{"file_path": "a.py"}'},
+                    "function": {"name": "exec_command", "arguments": '{"cmd": "cat -- a.py"}'},
                 }
             ],
         }
     ]
+
+
+def test_homogenize_tool_call_translates_supported_argument_shapes():
+    from stratum.data.magpie import _homogenize_tool_call
+
+    cases = [
+        ("Bash", {"command": "ls -la"}, "exec_command", {"cmd": "ls -la"}),
+        ("bash", {"command": "ls"}, "exec_command", {"cmd": "ls"}),
+        ("ExecuteCommand", {"command": "deploy", "cwd": "/app"}, "exec_command", {"cmd": "deploy", "workdir": "/app"}),
+        ("Read", {"file_path": "src/main.py"}, "exec_command", {"cmd": "cat -- src/main.py"}),
+        ("read", {"path": "my file.py"}, "exec_command", {"cmd": "cat -- 'my file.py'"}),
+        ("Tool", {"command": "make"}, "exec_command", {"cmd": "make"}),
+        ("View", {"path": "/tmp/img.png"}, "view_image", {"path": "/tmp/img.png", "detail": "high"}),
+    ]
+    for name, args, target, expected in cases:
+        assert _homogenize_tool_call(name, args) == (target, expected, "function")
+
+
+def test_homogenize_write_preserves_overwrite_semantics_for_layer_two():
+    from stratum.data.magpie import _homogenize_tool_call
+
+    args = {"file_path": "hello.py", "content": "print('hello')"}
+    for name in ("Write", "write"):
+        assert _homogenize_tool_call(name, args) == (name, args, "function")
+
+
+def test_homogenize_edit_preserves_context_and_replace_all_for_layer_two():
+    from stratum.data.magpie import _homogenize_tool_call
+
+    args = {"file_path": "main.py", "old_string": "foo", "new_string": "bar", "replace_all": True}
+    for name in ("Edit", "edit", "EditInitial"):
+        assert _homogenize_tool_call(name, args) == (name, args, "function")
+
+
+def test_homogenize_unknown_tool_passes_through():
+    """Unknown tool names are not mapped — pass through unchanged."""
+    from stratum.data.magpie import _homogenize_tool_call
+
+    codex_name, codex_args, type_hint = _homogenize_tool_call(
+        "unknown_tool", {"some_arg": "value"}
+    )
+    assert codex_name == "unknown_tool"
+    assert type_hint == "function"
+
+
+def test_homogenize_mcp_tool_not_affected():
+    """Tools with namespaces (MCP) are not in TOOL_NAME_MAP — pass through."""
+    from stratum.data.magpie import _homogenize_tool_call
+
+    codex_name, codex_args, type_hint = _homogenize_tool_call(
+        "list_programs", {}
+    )
+    assert codex_name == "list_programs"
+    assert type_hint == "function"
+
+
+def test_homogenize_todowrite_retains_priority_and_position_for_layer_two():
+    from stratum.data.magpie import _homogenize_tool_call
+
+    args = {"todos": [{"content": "Write deliverable", "status": "in_progress", "priority": "high", "position": 1}]}
+    assert _homogenize_tool_call("todowrite", args) == ("todowrite", args, "function")
+
+
+def test_homogenize_todowrite_as_tool_call():
+    """todowrite arriving as OpenAI tool_call produces update_plan."""
+    from stratum.data.magpie import normalize_messages
+
+    msgs = normalize_messages([
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"name": "todowrite", "arguments": {"todos": [
+                {"content": "Step one", "status": "completed"},
+            ]}}
+        ]},
+    ])
+    assert msgs[0]["tool_calls"][0]["function"]["name"] == "update_plan"
+    args = msgs[0]["tool_calls"][0]["function"]["arguments"]
+    assert '"step": "Step one"' in args
+    assert '"status": "completed"' in args
+
+
+def test_homogenize_todowrite_retains_lifecycle_history_for_layer_two():
+    from stratum.data.magpie import _homogenize_tool_call
+
+    args = {"task_id": 1, "title": "Clear stale comments", "transitions": [{"status": "completed", "finding": "Done"}]}
+    assert _homogenize_tool_call("todowrite", args) == ("todowrite", args, "function")
+
+
+def test_homogenize_todowrite_from_claude_trace():
+    """todowrite arriving as Claude tool_use produces update_plan."""
+    from stratum.data.magpie import claude_row_to_openai_messages
+
+    msgs = claude_row_to_openai_messages({
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "toolu_01", "name": "todowrite", "input": {
+                    "todos": [{"content": "Do thing", "status": "in_progress"}]
+                }},
+            ],
+        }
+    })
+    assert msgs[0]["tool_calls"][0]["function"]["name"] == "update_plan"
+    args = json.loads(msgs[0]["tool_calls"][0]["function"]["arguments"])
+    assert args["plan"][0]["step"] == "Do thing"
+    assert args["plan"][0]["status"] == "in_progress"
+
+
+def test_homogenize_todowrite_hermes_sharegpt():
+    """todowrite arriving as Hermes tool_call produces update_plan."""
+    from stratum.data.magpie import extract_magpie_example
+
+    example = extract_magpie_example({
+        "conversations": [
+            {"from": "human", "value": "plan the work"},
+            {"from": "gpt", "value": '<tool_call>{"name":"todowrite","arguments":{"todos":[{"content":"Investigate","status":"completed"}]}}</tool_call>'},
+            {"from": "tool_result", "value": "done"},
+        ]
+    })
+    assert example.messages[1]["tool_calls"][0]["function"]["name"] == "update_plan"
+    args = json.loads(example.messages[1]["tool_calls"][0]["function"]["arguments"])
+    assert args["plan"][0]["step"] == "Investigate"
+
+
+def test_homogenize_todowrite_does_not_invent_an_empty_plan():
+    from stratum.data.magpie import _homogenize_tool_call
+
+    assert _homogenize_tool_call("todowrite", {}) == ("todowrite", {}, "function")
+
+
+def test_homogenize_todowrite_not_in_other_tools():
+    """todowrite mapping does not affect other tools."""
+    from stratum.data.magpie import _homogenize_tool_call
+
+    codex_name, _, _ = _homogenize_tool_call("exec_command", {"cmd": "ls"})
+    assert codex_name == "exec_command"  # unchanged
+
+
+def test_normalize_codex_response_items_preserves_strict_tool_shapes():
+    items = normalize_codex_response_items(
+        [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "list files"}]},
+            {
+                "type": "function_call",
+                "call_id": "call_shell",
+                "name": "shell_command",
+                "arguments": '{"command":"ls","workdir":"/tmp"}',
+            },
+            {"type": "function_call_output", "call_id": "call_shell", "output": "ok"},
+            {
+                "type": "custom_tool_call",
+                "call_id": "call_patch",
+                "name": "apply_patch",
+                "input": "*** Begin Patch\n*** End Patch\n",
+                "status": "completed",
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "call_patch",
+                "output": '{"output":"Success. Updated files\\n","metadata":{"exit_code":0}}',
+            },
+        ]
+    )
+
+    assert items[1] == {
+        "type": "function_call",
+        "call_id": "call_shell",
+        "name": "shell_command",
+        "arguments": '{"command":"ls","workdir":"/tmp"}',
+    }
+    assert items[3]["type"] == "custom_tool_call"
+    assert items[3]["input"].startswith("*** Begin Patch")
+    assert validate_codex_response_items(items, require_outputs=True) == []
+
+
+def test_codex_response_items_to_openai_messages_for_tokenizer_path():
+    messages = codex_response_items_to_openai_messages(
+        normalize_codex_response_items(
+            [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "patch it"}]},
+                {"type": "custom_tool_call", "call_id": "call_patch", "name": "apply_patch", "input": "patch text"},
+                {"type": "custom_tool_call_output", "call_id": "call_patch", "output": "done"},
+            ]
+        )
+    )
+
+    assert messages == [
+        {"role": "user", "content": "patch it"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_patch",
+                    "type": "function",
+                    "function": {"name": "apply_patch", "arguments": '{"input": "patch text"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_patch", "content": "done"},
+    ]
+
+
+def test_codex_custom_tool_call_renders_as_ornith_xml_parameters():
+    messages = codex_response_items_to_openai_messages(
+        normalize_codex_response_items(
+            [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "patch it"}]},
+                {"type": "custom_tool_call", "call_id": "call_patch", "name": "apply_patch", "input": "patch text"},
+                {"type": "custom_tool_call_output", "call_id": "call_patch", "output": "done"},
+            ]
+        )
+    )
+
+    rendered = render_qwen_xml_tool_messages(messages)
+
+    assert "<tool_call>" in rendered
+    assert "<function=apply_patch>" in rendered
+    assert "<parameter=input>\npatch text\n</parameter>" in rendered
+    assert "<tool_response>\ndone\n</tool_response>" in rendered
+
+
+def test_tool_call_normalization_translates_unsafe_names_for_ornith_xml():
+    messages = normalize_messages(
+        [
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "bad tool/>",
+                            "arguments": json.dumps({"file path": "x", "3flag": True}),
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+        ]
+    )
+    tools = normalize_tools(
+        [
+            {
+                "name": "bad tool/>",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"file path": {"type": "string"}, "3flag": {"type": "boolean"}},
+                    "required": ["file path"],
+                },
+            }
+        ]
+    )
+
+    assert validate_ornith_tool_messages(messages, tools) == []
+    rendered = render_qwen_xml_tool_messages(messages)
+    assert "<function=bad_tool>" in rendered
+    assert "<parameter=file_path>\nx\n</parameter>" in rendered
+    assert "<parameter=arg_1_3flag>\ntrue\n</parameter>" in rendered
+    assert "bad tool/>" not in rendered
+
+    assert tools[0]["function"]["name"] == "bad_tool"
+    assert set(tools[0]["function"]["parameters"]["properties"]) == {"file_path", "arg_1_3flag"}
+    assert tools[0]["function"]["parameters"]["required"] == ["file_path"]
+
+
+def test_validate_codex_response_items_matches_codex_call_output_invariants():
+    assert validate_codex_response_items(
+        normalize_codex_response_items(
+            [
+                {"type": "custom_tool_call_output", "call_id": "missing", "output": "orphan"},
+                {"type": "tool_search_call", "call_id": "search_1", "execution": "client", "arguments": {}},
+            ]
+        ),
+        require_outputs=True,
+    ) == [
+        "items[0].custom_tool_call_output has no prior matching call_id='missing'",
+        "tool_search_call call_id='search_1' is missing tool_search_output",
+    ]
+
+
+def test_extract_magpie_example_normalizes_codex_response_input_rows():
+    example = extract_magpie_example(
+        {
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "search tools"}]},
+                {"type": "tool_search_call", "call_id": "search_1", "execution": "client", "arguments": {"query": "github"}},
+                {
+                    "type": "tool_search_output",
+                    "call_id": "search_1",
+                    "execution": "client",
+                    "status": "completed",
+                    "tools": [{"name": "mcp__codex_apps__github", "type": "namespace", "tools": []}],
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_gh",
+                    "namespace": "mcp__codex_apps__github",
+                    "name": "_fetch_issue",
+                    "arguments": '{"repo":"owner/repo","issue_number":7}',
+                },
+                {"type": "function_call_output", "call_id": "call_gh", "output": "issue body"},
+            ]
+        }
+    )
+
+    assert example.processor == "codex_response_items"
+    assert example.metadata is not None
+    assert example.metadata["codex_response_item_errors"] == []
+    assert _chat_projection(example.messages) == [
+        {"role": "user", "content": "search tools"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_gh",
+                    "type": "function",
+                    "function": {"name": "mcp__codex_apps__github_fetch_issue", "arguments": '{"repo": "owner/repo", "issue_number": 7}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_gh", "content": "issue body"},
+    ]
+
+
+def test_codex_function_call_with_namespace_produces_qualified_tool_name():
+    """Namespace field on function_call is propagated into the tool name."""
+    messages = codex_response_items_to_openai_messages(
+        normalize_codex_response_items(
+            [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "decompile it"}]},
+                {
+                    "type": "function_call",
+                    "call_id": "call_decomp",
+                    "namespace": "mcp__ghidra_mcp",
+                    "name": "decompile_function",
+                    "arguments": '{"name":"FUN_1023c600"}',
+                },
+                {"type": "function_call_output", "call_id": "call_decomp", "output": "void func() {}"},
+            ]
+        )
+    )
+
+    assert messages[1]["tool_calls"][0]["function"]["name"] == "mcp__ghidra_mcp__decompile_function"
+
+
+def test_codex_function_call_without_namespace_stays_unchanged():
+    """No namespace -> tool name is used as-is."""
+    messages = codex_response_items_to_openai_messages(
+        normalize_codex_response_items(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": "call_exec",
+                    "name": "exec_command",
+                    "arguments": '{"cmd":"ls"}',
+                },
+                {"type": "function_call_output", "call_id": "call_exec", "output": "ok"},
+            ]
+        )
+    )
+    assert messages[0]["tool_calls"][0]["function"]["name"] == "exec_command"
+
+
+def test_normalize_codex_response_item_flattens_namespace_tools():
+    """tool_search_output with type:namespace wrappers is flattened."""
+    items = normalize_codex_response_items(
+        [
+            {"type": "tool_search_call", "call_id": "search_1", "execution": "client", "arguments": {}},
+            {
+                "type": "tool_search_output",
+                "call_id": "search_1",
+                "execution": "client",
+                "status": "completed",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "mcp__ghidra_mcp",
+                        "description": "Ghidra MCP tools",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "list_programs",
+                                "description": "List programs",
+                                "strict": False,
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                            {
+                                "type": "function",
+                                "name": "decompile_function",
+                                "description": "Decompile a function",
+                                "strict": False,
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"name": {"type": "string"}},
+                                    "required": ["name"],
+                                },
+                            },
+                        ],
+                    },
+                    {"type": "function", "name": "native_tool", "parameters": {"type": "object", "properties": {}}},
+                ],
+            },
+        ]
+    )
+
+    # item at index 1 is the (now flattened) tool_search_output
+    assert items[1]["type"] == "tool_search_output"
+    assert len(items[1]["tools"]) == 3
+    assert items[1]["tools"][0]["name"] == "mcp__ghidra_mcp__list_programs"
+    assert items[1]["tools"][1]["name"] == "mcp__ghidra_mcp__decompile_function"
+    assert items[1]["tools"][2]["name"] == "native_tool"
+
+
+def test_extract_tool_definitions_from_codex_items_collects_tool_schemas():
+    """_extract_tool_definitions_from_codex_items returns normalized schemas.
+
+    Must go through extract_magpie_example since the helper is private.
+    """
+    example = extract_magpie_example(
+        {
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "tool_search_call", "call_id": "s1", "execution": "client", "arguments": {}},
+                {
+                    "type": "tool_search_output",
+                    "call_id": "s1",
+                    "execution": "client",
+                    "status": "completed",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "mcp__files",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "read_file",
+                                    "description": "Read a file",
+                                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ]
+        }
+    )
+    assert example.processor == "codex_response_items"
+    assert example.tools is not None
+    assert len(example.tools) == 1
+    assert example.tools[0]["type"] == "function"
+    assert example.tools[0]["function"]["name"] == "mcp__files__read_file"
+    assert example.tools[0]["function"]["parameters"]["properties"]["path"]["type"] == "string"
+
+
+def test_extract_magpie_example_codex_includes_tool_definitions():
+    """extract_magpie_example populates tools from tool_search_output."""
+    example = extract_magpie_example(
+        {
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "search"}]},
+                {"type": "tool_search_call", "call_id": "s1", "execution": "client", "arguments": {}},
+                {
+                    "type": "tool_search_output",
+                    "call_id": "s1",
+                    "execution": "client",
+                    "status": "completed",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "mcp__ghidra_mcp",
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "name": "list_programs",
+                                    "parameters": {"type": "object", "properties": {}},
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_p1",
+                    "namespace": "mcp__ghidra_mcp",
+                    "name": "list_programs",
+                    "arguments": "{}",
+                },
+                {"type": "function_call_output", "call_id": "call_p1", "output": "program list"},
+            ]
+        }
+    )
+
+    assert example.processor == "codex_response_items"
+    assert example.tools is not None
+    assert len(example.tools) == 1
+    assert example.tools[0]["function"]["name"] == "mcp__ghidra_mcp__list_programs"
+    # tool call name also qualified
+    assert example.messages[1]["tool_calls"][0]["function"]["name"] == "mcp__ghidra_mcp__list_programs"
+
+
+def test_codex_developer_role_preserved():
+    """developer-role messages survive normalization and OpenAI conversion."""
+    items = normalize_codex_response_items([
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<permissions instructions>\nsandbox_mode is read-only\n</permissions instructions>"}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "list files"}]},
+    ])
+    assert len(items) == 2
+    assert items[0]["role"] == "developer"
+    assert items[1]["role"] == "user"
+
+    msgs = codex_response_items_to_openai_messages(items)
+    assert len(msgs) == 2
+    assert msgs[0]["role"] == "developer"
+    assert "sandbox_mode" in msgs[0]["content"]
+    assert msgs[1]["role"] == "user"
+
+
+def test_codex_reasoning_merged_into_following_assistant_message():
+    """Standalone reasoning items are merged as <reasoning> text into the next
+    assistant / function_call message."""
+    items = normalize_codex_response_items([
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "find the function"}]},
+        {
+            "type": "reasoning",
+            "id": "reason_1",
+            "summary": [{"type": "summary_text", "text": "I need to decompile the function at 0x1023c600"}],
+        },
+        {
+            "type": "function_call",
+            "call_id": "call_decomp",
+            "name": "decompile_function_by_address",
+            "arguments": '{"address":"0x1023c600"}',
+        },
+        {"type": "function_call_output", "call_id": "call_decomp", "output": "void func() {}"},
+    ])
+    msgs = codex_response_items_to_openai_messages(items)
+    # user, assistant (with reasoning), tool
+    assert len(msgs) == 3
+    assert msgs[0]["role"] == "user"
+    # The reasoning summary should appear in the assistant message content
+    assert msgs[1]["role"] == "assistant"
+    assert "<reasoning>" in msgs[1]["content"]
+    assert "decompile the function" in msgs[1]["content"]
+    assert "</reasoning>" in msgs[1]["content"]
+    assert msgs[2]["role"] == "tool"
+
+
+def test_codex_reasoning_without_following_call_is_preserved_at_turn_boundary():
+    items = normalize_codex_response_items([
+        {"type": "message", "role": "user", "content": "hi"},
+        {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thinking..."}]},
+        {"type": "message", "role": "user", "content": "bye"},
+    ])
+    assert codex_response_items_to_openai_messages(items) == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "reasoning_content": "thinking..."},
+        {"role": "user", "content": "bye"},
+    ]
+
+
+def test_codex_output_status_preserved():
+    """status field on function_call_output survives conversion."""
+    items = normalize_codex_response_items([
+        {"type": "function_call", "call_id": "call_exec", "name": "exec_command", "arguments": '{"cmd":"ls"}'},
+        {"type": "function_call_output", "call_id": "call_exec", "output": "command not found", "status": "error"},
+    ])
+    msgs = codex_response_items_to_openai_messages(items)
+    assert len(msgs) == 2
+    assert msgs[0]["role"] == "assistant"
+    assert msgs[1]["role"] == "tool"
+    assert msgs[1]["status"] == "error"
+    assert msgs[1]["content"] == "command not found"
+
+
+def test_codex_output_without_status_has_no_status_field():
+    """function_call_output items without a status field should not have one added."""
+    items = normalize_codex_response_items([
+        {"type": "function_call", "call_id": "call_ok", "name": "exec_command", "arguments": '{"cmd":"ls"}'},
+        {"type": "function_call_output", "call_id": "call_ok", "output": "file1.txt"},
+    ])
+    msgs = codex_response_items_to_openai_messages(items)
+    assert len(msgs) == 2
+    assert "status" not in msgs[1]
+    assert msgs[1]["content"] == "file1.txt"
 
 
 def test_normalize_messages_converts_claude_content_tool_items():
@@ -587,19 +1188,19 @@ def test_normalize_messages_converts_claude_content_tool_items():
         ]
     )
 
-    assert messages == [
+    assert _chat_projection(messages) == [
         {
             "role": "assistant",
             "content": "Reading.",
             "tool_calls": [
                 {
-                    "id": "toolu_3",
+                    "id": "call_3",
                     "type": "function",
-                    "function": {"name": "Read", "arguments": '{"file_path": "b.cpp"}'},
+                    "function": {"name": "exec_command", "arguments": '{"cmd": "cat -- b.cpp"}'},
                 }
             ],
         },
-        {"role": "tool", "content": "ok", "tool_call_id": "toolu_3"},
+        {"role": "tool", "content": "ok", "tool_call_id": "call_3"},
     ]
 
 
@@ -645,6 +1246,7 @@ def test_tokenize_magpie_example_drops_rejected_tool_schema_but_keeps_messages()
         source=source,
         original_id="0",
         max_seq_len=64,
+        allow_lossy_tool_fallback=True,
     )
 
     assert row is not None
@@ -753,20 +1355,20 @@ def test_claude_events_to_openai_messages_preserves_tool_calls_and_results():
 
     messages = claude_events_to_openai_messages(events)
 
-    assert messages == [
+    assert _chat_projection(messages) == [
         {"role": "user", "content": "inspect the file"},
         {
             "role": "assistant",
             "content": "Reading now.",
             "tool_calls": [
                 {
-                    "id": "toolu_1",
+                    "id": "call_1",
                     "type": "function",
-                    "function": {"name": "Read", "arguments": '{"file_path": "a.cpp"}'},
+                    "function": {"name": "exec_command", "arguments": '{"cmd": "cat -- a.cpp"}'},
                 }
             ],
         },
-        {"role": "tool", "content": "contents", "tool_call_id": "toolu_1"},
+        {"role": "tool", "content": "contents", "tool_call_id": "call_1"},
     ]
 
 
@@ -848,3 +1450,53 @@ def test_extract_text_renders_pi_squared_rows():
     assert "Question:\nWhen did" in text
     assert "Reasoning:\nThe relevant evidence" in text
     assert "Answer:\n2024" in text
+
+
+def test_real_fable5_session_produces_codex_shaped_output():
+    """A real Fable 5 Claude session file processed through the normalizer
+    produces Codex-native tool names and call_ IDs."""
+    session_path = Path("/home/harri/qz-fable/real_fable/004c0d63-c96f-431d-8cf8-f78ca9367eb5.jsonl")
+    if not session_path.exists():
+        pytest.skip("Fable 5 session file not available on this machine")
+
+    # Read the session file and group rows into Claude events
+    events: list[dict] = []
+    with open(session_path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            events.append({"row": row, "line": len(events)})
+
+    # Process through the normalizer
+    messages = claude_events_to_openai_messages(events)
+
+    # Must produce at least some messages
+    assert len(messages) > 0, "normalizer produced empty output for Fable 5 session"
+
+    # Candidate source names may remain only with an explicit Layer 2 route.
+    mapped_names = set(TOOL_NAME_MAP) - {"web_search"}
+    for msg in messages:
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function", {})
+            name = fn.get("name", "")
+            if name in mapped_names:
+                assert tc["translation"]["status"] == "deferred"
+                assert tc["translation"]["source_name"] == name
+            cid = tc.get("id", "")
+            assert cid.startswith("call_") or not cid, \
+                f"non-Codex call_id: {cid!r}"
+
+    # Check tool result messages have call_ IDs
+    for msg in messages:
+        if msg.get("role") == "tool":
+            tcid = msg.get("tool_call_id", "")
+            assert tcid.startswith("call_") or not tcid, \
+                f"non-Codex tool_call_id: {tcid!r}"
+
+    # Check that at least some tool calls were mapped
+    all_roles = [m["role"] for m in messages]
+    assert "assistant" in all_roles, "no assistant messages"
+    assert any("tool_calls" in m for m in messages if m.get("role") == "assistant"), \
+        "no tool calls in output"

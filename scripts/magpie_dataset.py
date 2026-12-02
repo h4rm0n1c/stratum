@@ -94,6 +94,7 @@ def build_source_shard(
     no_tokenize_text: bool,
     max_scan_rows_per_source: int | None,
     shuffle_buffer_size: int,
+    anonymize: bool = False,
 ) -> tuple[str, str, dict]:
     tokenizer = None if no_tokenize_text else load_tokenizer(tokenizer_name)
     if source.kind.startswith("local"):
@@ -103,6 +104,7 @@ def build_source_shard(
             max_seq_len=max_seq_len,
             seed=sample_seed,
             require_tokenizer_for_text=not no_tokenize_text,
+            anonymize=anonymize,
         )
     elif source.kind == "hf_dataset":
         if tokenizer is None:
@@ -114,6 +116,7 @@ def build_source_shard(
             seed=sample_seed,
             max_scan_rows=max_scan_rows_per_source,
             shuffle_buffer_size=shuffle_buffer_size,
+            anonymize=anonymize,
         )
     elif source.kind == "pending_external":
         raise RuntimeError(
@@ -181,6 +184,7 @@ def main() -> None:
     summarize_parser.add_argument("--labels", type=Path, required=True)
     build_parser = sub.add_parser("build-local", help="Build from local sources in the registry.")
     build_parser.add_argument("--no-tokenize-text", action="store_true", help="Only include pre-tokenized rows.")
+    build_parser.add_argument("--anonymize-pii", action="store_true", help="Anonymize PII per NIST SP 800-188.")
     build_parser.add_argument(
         "--limit-bucket",
         action="append",
@@ -188,6 +192,7 @@ def main() -> None:
         help="Restrict build to one bucket; may be passed multiple times for dry runs.",
     )
     full_parser = sub.add_parser("build", help="Build all selected registry sources, including streaming HF datasets.")
+    full_parser.add_argument("--anonymize-pii", action="store_true", help="Anonymize PII per NIST SP 800-188.")
     full_parser.add_argument(
         "--limit-bucket",
         action="append",
@@ -249,6 +254,7 @@ def main() -> None:
         "no_tokenize_text": getattr(args, "no_tokenize_text", False),
         "max_scan_rows_per_source": getattr(args, "max_scan_rows_per_source", None),
         "shuffle_buffer_size": getattr(args, "shuffle_buffer_size", 10_000),
+        "anonymize": getattr(args, "anonymize_pii", False),
     }
     print(
         json.dumps(
