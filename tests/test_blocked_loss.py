@@ -157,5 +157,28 @@ class BlockedPostfixCausalLMLossTests(unittest.TestCase):
         self.assertTrue(torch.allclose(test_hidden.grad, ref_hidden.grad, atol=1e-6, rtol=1e-6))
 
 
+    def test_fp16_block_sum_does_not_overflow(self):
+        # 2048 tokens with a mean loss of ~40 sum to ~80k, above fp16's 65504.
+        if not torch.cuda.is_available():
+            self.skipTest("fp16 cross-entropy needs CUDA")
+        torch.manual_seed(0)
+        seq, hidden, vocab = 2049, 8, 64
+        lm_head = nn.Linear(hidden, vocab, bias=False).cuda().half()
+        with torch.no_grad():
+            lm_head.weight.zero_()
+            lm_head.weight[0].fill_(10.0)  # token 0 dominates every prediction
+        lm_head.weight.requires_grad_(False)
+        hidden_states = torch.ones(1, seq, hidden, device="cuda", dtype=torch.float16,
+                                   requires_grad=True)
+        labels = torch.ones(1, seq, dtype=torch.long, device="cuda")  # never token 0
+        loss = BlockedPostfixCausalLMLoss.apply(
+            hidden_states, labels, None, lm_head, vocab, 4096, -100, False, False,
+        )
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertAlmostEqual(loss.item(), 80.0, delta=0.5)
+        loss.backward()
+        self.assertTrue(torch.isfinite(hidden_states.grad).all().item())
+
+
 if __name__ == "__main__":
     unittest.main()

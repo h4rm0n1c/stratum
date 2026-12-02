@@ -38,13 +38,17 @@ def _make_block_loss(
     Labels: [batch, chunk] or [chunk] pre-shift (the outer code handles shifting).
     """
     logits = lm_head(block_hidden)
-    loss = nn.functional.cross_entropy(
+    # Per-token losses fit in the logits dtype, but their block sum does not:
+    # in fp16 a 2048-token block overflows (>65504) once the mean token loss
+    # exceeds about 32, which logged loss=inf while gradients stayed finite.
+    # Sum in fp32 without upcasting the [tokens, vocab] logits.
+    per_token = nn.functional.cross_entropy(
         logits.reshape(-1, vocab_size),
         block_labels.reshape(-1),
         ignore_index=ignore_index,
-        reduction="sum",
+        reduction="none",
     )
-    return loss / num_items
+    return per_token.float().sum() / num_items
 
 
 def _compute_stream_context(tensor: torch.Tensor):
@@ -116,7 +120,7 @@ class BlockedPostfixCausalLMLoss(torch.autograd.Function):
                 "[tokens, hidden] or [batch, seq, hidden]"
             )
 
-        loss_sum = hidden_states.new_zeros(())
+        loss_sum = hidden_states.new_zeros((), dtype=torch.float32)
         with torch.enable_grad(), _compute_stream_context(hidden_states):
             for start in range(0, seq_len, token_chunk_size):
                 end = min(start + token_chunk_size, seq_len)
