@@ -208,6 +208,9 @@ class NF4Prefetch:
                         owner=entry.owner, pname=entry.pname,
                     )
                 payload = entry.payload
+                # Payloads were copied on the prefetch stream and are read here.
+                for _t in (entry.quantized, entry.absmax, entry.code):
+                    _t.record_stream(current)
                 q_state = QuantState(
                     absmax=entry.absmax,
                     shape=payload.shape,
@@ -216,9 +219,11 @@ class NF4Prefetch:
                     quant_type=payload.quant_type,
                     dtype=payload.dtype,
                 )
+                _dequantized = dequantize_4bit(entry.quantized, q_state).contiguous()
+                _record_consumer_streams(_dequantized)
                 _replace_param_data(
                     entry.param,
-                    dequantize_4bit(entry.quantized, q_state).contiguous(),
+                    _dequantized,
                     owner=entry.owner, pname=entry.pname,
                 )
                 tensors += 1
@@ -1164,6 +1169,27 @@ def upload_stream(
     return tensors
 
 
+def _record_consumer_streams(t: torch.Tensor) -> None:
+    """Tell the caching allocator which streams read *t* besides its allocator.
+
+    Weights are materialized on side streams (param_upstream, NF4 prefetch)
+    but read by kernels on the default/compute stream. Without
+    ``record_stream`` a later ``free_weights`` returns the block to the
+    allocating stream's pool immediately, and the next layer's upload on that
+    stream can overwrite it while queued compute kernels still read it. That
+    corruption only appears when nothing synchronizes (no timing events, no
+    ``.item()``), which is how it hid in timing-enabled runs.
+    """
+    if not t.is_cuda or t.numel() == 0:
+        return
+    device = t.device
+    current = torch.cuda.current_stream(device)
+    default = torch.cuda.default_stream(device)
+    t.record_stream(default)
+    if current != default:
+        t.record_stream(current)
+
+
 @torch.no_grad()
 def ensure_weights(module: torch.nn.Module, device_id: int) -> int:
     """Upload NF4 payloads to GPU and dequant to FP16 for all params in *module*.
@@ -1188,6 +1214,7 @@ def ensure_weights(module: torch.nn.Module, device_id: int) -> int:
             dst = torch.empty(fp16_payload.shape, dtype=fp16_payload.dtype, device=device)
             copy_tensor_chunked(fp16_payload.data, dst, chunk_bytes=DEFAULT_CHUNK_UPLOAD_BYTES, non_blocking=True)
             param.data = dst
+            _record_consumer_streams(dst)
             tensors += 1
             continue
         payload = getattr(param, NF4_ATTR, None)
@@ -1200,6 +1227,7 @@ def ensure_weights(module: torch.nn.Module, device_id: int) -> int:
                         "trainable parameters between stages"
                     )
                 param.data = param.data.to(device, non_blocking=True)
+                _record_consumer_streams(param.data)
                 tensors += 1
             continue
         if param.data.numel() > 0:
@@ -1231,9 +1259,11 @@ def ensure_weights(module: torch.nn.Module, device_id: int) -> int:
             blocksize=payload.blocksize, quant_type=payload.quant_type, dtype=dtype,
         )
         _owner2, _pname2 = _ensure_owner_map.get(id(param), (None, None))
+        _dequantized = dequantize_4bit(q_gpu, q_state).contiguous()
+        _record_consumer_streams(_dequantized)
         _replace_param_data(
             param,
-            dequantize_4bit(q_gpu, q_state).contiguous(),
+            _dequantized,
             owner=_owner2, pname=_pname2,
         )
         tensors += 1
@@ -1260,9 +1290,11 @@ def ensure_weights(module: torch.nn.Module, device_id: int) -> int:
         if _buf_replaced:
             # Already on CPU from register_buffer above.
             buf.data = buf.data.to(device, non_blocking=True)
+            _record_consumer_streams(buf.data)
             tensors += 1
         elif buf.data.device != device:
             buf.data = buf.data.to(device, non_blocking=True)
+            _record_consumer_streams(buf.data)
             tensors += 1
     return tensors
 
@@ -1352,6 +1384,9 @@ def free_weights(module: torch.nn.Module) -> int:
             continue
         if param.data.numel() == 0:
             continue
+        # Defer allocator reuse until work already queued on the default and
+        # freeing streams (which may read this weight) has finished.
+        _record_consumer_streams(param.data)
         param.data = torch.empty(0, dtype=param.dtype, device=param.device)
         tensors += 1
     return tensors
