@@ -3,6 +3,18 @@
 Stratum is a reference-backed port, not a clean-room rewrite. Keep these local
 paths as the first places to check before changing training behavior.
 
+Which source to trust depends on the question:
+
+- **Model behavior** (forward math, norms, losses, weight layout): plain
+  Hugging Face transformers is the ground truth. Adapter changes must keep
+  Stratum's step-1 loss matching a plain-HF forward on the same rows.
+- **Runtime mechanics** (streams, memory, scheduling, transfers, optimizer):
+  upstream RoundPipe, https://github.com/thustorage/RoundPipe.
+- **qz-roundpipe** is a retired local prototype and historical reference only.
+  Its LFM2.5 code had bugs that Stratum inherited until 2026-12-03 (missing
+  final norm, wrong flash_attn_v100 output transpose), so check its
+  model-specific behavior against HF before porting it.
+
 ## Primary Sources
 
 | Area | Reference |
