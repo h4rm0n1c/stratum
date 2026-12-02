@@ -179,6 +179,14 @@ eager path recorded no stats, so QK-Clip silently never clipped.
   the capability-dispatched varlen kernel. Qwen3-MoE also wraps its sparse
   MoE blocks for 2D packed input. Packed sliding-window layers raise and ask
   for `--no-packing`.
+- **LFM2.5 was not training before 2026-12-03.** The postfix skipped the
+  final norm (`model.embedding_norm`), and the streaming NF4 build loaded the
+  wrong ShortConv weights from substage-local layer names. Treat every
+  earlier LFM2.5 loss figure in this document, including the
+  "Current validation baseline" final loss of 10.56, as invalid. After the
+  fix, step-1 loss matches plain HF on the same row. Delete pre-v2 NF4
+  caches: they may contain other layers' weights. Cache files are now
+  keyed and verified by global parameter name.
 - **Blocked postfix loss** sums per-token cross-entropy in fp32. The fp16
   block sum overflowed and logged `loss: inf` (finite gradients) on LFM2.5.
 
@@ -340,7 +348,7 @@ Observed result:
 | Placement | 6 decoder layers on GPU0, 18 decoder layers on GPU1 |
 | Transfer | Host-staged boundary path used twice per training step |
 | Sequence padding | `--pad-to-multiple` auto-raised to 32 for flash attention |
-| Step metrics | 5 finite-loss steps, final logged loss `10.5647` |
+| Step metrics | 5 finite-loss steps, final logged loss `10.5647` (**invalid**: final norm missing and ShortConv weights mis-loaded; see runtime correctness notes) |
 | Throughput | Warm steps around 3000 tokens/s for batch 2 / 2 microbatches |
 | Peaks | GPU0 ~4.6 GiB, GPU1 ~19.3 GiB |
 | Checkpoints | `checkpoint-5/` and `final/` wrote PEFT `adapter_model.safetensors` |

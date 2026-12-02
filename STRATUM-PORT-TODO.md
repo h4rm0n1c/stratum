@@ -378,10 +378,29 @@ Source: `train_lfm25_roundpipe_lora.py:120-298`
   baseline guard prevents eroding adapters on heads whose base-model logits
   exceed the threshold.
 - [x] Blocked postfix loss fp16 sum overflow (`loss: inf`) fixed.
-- [ ] LFM2.5 loss is ~11.7 (worse than uniform over the vocab, ln V ≈ 11.1) on the
-  2026-12-03 smoke; the June baseline's 10.56 was also near-random. Qwen3
-  trains normally through the same pipeline. Investigate the LFM2.5-specific
-  path (3D expert NF4, ShortConv packing, model revision dd83f5cb, labels).
+- [x] LFM2.5 near-random loss (2026-12-03). Two bugs, both present since the
+  initial commit, so the June "baseline" (10.56) was never training:
+  1. The postfix looked for `output_norm`/`norm` and silently skipped the
+     final norm; HF names it `model.embedding_norm`. Now required, and
+     registered under its HF name.
+  2. The streaming (low-RSS) NF4 build resolved checkpoint keys from
+     substage-local layer names (`layers.1.layer.conv...` matched
+     `model.layers.1.conv...`), loading the wrong ShortConv weights for all
+     18 conv layers. NF4 cache files were also keyed by local names, so
+     substages overwrote each other. Keys now resolve only through the
+     wrapped layer's global index; cache v2 stores and checks the global name.
+  After the fix, each step-1 loss matches plain-HF NF4 on the same row
+  within ~0.03, and the 2-GPU smoke trains at loss ~0.8-2.3.
+  Both bugs were inherited from qz-roundpipe (retired local harness; its
+  LFM script has the same final-norm lookup), so treat its LFM2.5 behavior
+  as unverified rather than as a parity reference.
+- [ ] `--nf4-scope layers` with the default low-RSS build crashes with
+  "Cannot copy out of meta tensor" (prefix/postfix stay on meta).
+- [ ] flash_attn_v100's batched kernel returns NaN for sequence lengths that
+  are not multiples of 32 (varlen is fine). Stratum pads batched input, but
+  the batched path should assert alignment rather than depend on callers.
+- [ ] `train.py` shuffles rows unseeded, so identical smokes score different
+  rows. Add a `--seed` for reproducible comparisons.
 - [x] LFM25 and Qwen35 `_FlashBackend` NamedTuple pattern — structured backend
   selection with hard failure on flash kernel error.
 
