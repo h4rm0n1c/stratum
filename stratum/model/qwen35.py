@@ -147,7 +147,7 @@ class Qwen35FlashAttention(Qwen3_5Attention):
             except RuntimeError as exc:
                 raise RuntimeError(
                     f"{varlen_backend.name} failed for Qwen3.5 layer {self.layer_idx}; "
-                    "not falling back to quadratic eager attention"
+                    f"not falling back to quadratic eager attention: {exc}"
                 ) from exc
 
             attn_output = attn_output * torch.sigmoid(gate)
@@ -207,7 +207,7 @@ class Qwen35FlashAttention(Qwen3_5Attention):
             except RuntimeError as exc:
                 raise RuntimeError(
                     f"{flash_backend.name} failed for Qwen3.5 layer {self.layer_idx}; "
-                    "not falling back to quadratic eager attention"
+                    f"not falling back to quadratic eager attention: {exc}"
                 ) from exc
 
         if flash_backend is None:

@@ -32,6 +32,7 @@ from stratum.context import (
     save_for_recompute,
 )
 from stratum.attention_backend import AttentionBackend, select_attention_backend
+from stratum.model.packed_attention import is_packed_mask, packed_causal_attention
 from stratum.qk_clip import flash_attention_with_qk_clip_stats, record_qk_clip_stats
 
 
@@ -71,6 +72,13 @@ class LlamaFlashAttention(LlamaAttention):
             raise ValueError("LlamaFlashAttention does not return attention weights")
         if self.training and getattr(self, "attention_dropout", 0.0):
             raise ValueError("flash-attn requires dropout=0.0")
+
+        if is_packed_mask(attention_mask):
+            attn_output = packed_causal_attention(
+                self, hidden_states, position_embeddings, attention_mask,
+                apply_rotary_pos_emb=apply_rotary_pos_emb, model_name="llama",
+            )
+            return self.o_proj(attn_output), None
 
         flash_backend = self._select_flash_backend(hidden_states.device)
 
@@ -117,7 +125,7 @@ class LlamaFlashAttention(LlamaAttention):
             except RuntimeError as exc:
                 raise RuntimeError(
                     f"{flash_backend.name} failed for Llama layer {self.layer_idx}; "
-                    "not falling back to quadratic eager attention"
+                    f"not falling back to quadratic eager attention: {exc}"
                 ) from exc
 
         if flash_backend is None:
@@ -189,6 +197,27 @@ class LlamaForCausalLMPrefix(nn.Module):
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
+
+        if is_packed_mask(attention_mask):
+            # Packed path: (tokens, hidden) with per-sample positions from the
+            # collator; attention uses cu_seqlens instead of a dense mask.
+            if position_ids is None:
+                raise ValueError(
+                    "packed training requires position_ids to be provided "
+                    "(per-segment positions that reset at boundaries)"
+                )
+            if position_ids.dim() == 1:
+                position_ids = position_ids.unsqueeze(0)
+            packed_mask = {
+                "cu_seqlens": attention_mask["cu_seqlens"],
+                "max_seqlen": attention_mask["max_seqlen"],
+            }
+            position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
+            save_for_recompute(packed_mask, position_ids, position_embeddings)
+            return (
+                inputs_embeds, packed_mask, position_ids, position_embeddings,
+                kwargs, labels, 0,
+            )
 
         seq_len = inputs_embeds.shape[1]
         ref_device = inputs_embeds.device

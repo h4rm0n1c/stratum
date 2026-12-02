@@ -36,6 +36,7 @@ from stratum.context import (
     save_for_recompute,
 )
 from stratum.attention_backend import AttentionBackend, select_attention_backend
+from stratum.model.packed_attention import is_packed_mask, packed_causal_attention
 from stratum.qk_clip import flash_attention_with_qk_clip_stats, record_qk_clip_stats
 
 
@@ -73,6 +74,13 @@ class Qwen3FlashAttention(Qwen3Attention):
             raise ValueError("Qwen3FlashAttention does not return attention weights")
         if self.training and getattr(self, "attention_dropout", 0.0):
             raise ValueError("flash-attn requires dropout=0.0")
+
+        if is_packed_mask(attention_mask):
+            attn_output = packed_causal_attention(
+                self, hidden_states, position_embeddings, attention_mask,
+                apply_rotary_pos_emb=apply_rotary_pos_emb, model_name="qwen3", q_norm=self.q_norm, k_norm=self.k_norm,
+            )
+            return self.o_proj(attn_output), None
 
         flash_backend = self._select_flash_backend(hidden_states.device)
 
@@ -118,7 +126,7 @@ class Qwen3FlashAttention(Qwen3Attention):
             except RuntimeError as exc:
                 raise RuntimeError(
                     f"{flash_backend.name} failed for Qwen3 layer {self.layer_idx}; "
-                    "not falling back to quadratic eager attention"
+                    f"not falling back to quadratic eager attention: {exc}"
                 ) from exc
 
         if flash_backend is None:
@@ -194,6 +202,27 @@ class Qwen3ForCausalLMPrefix(nn.Module):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        if is_packed_mask(attention_mask):
+            # Packed path: (tokens, hidden) with per-sample positions from the
+            # collator; attention uses cu_seqlens instead of a dense mask.
+            if position_ids is None:
+                raise ValueError(
+                    "packed training requires position_ids to be provided "
+                    "(per-segment positions that reset at boundaries)"
+                )
+            if position_ids.dim() == 1:
+                position_ids = position_ids.unsqueeze(0)
+            packed_mask = {
+                "cu_seqlens": attention_mask["cu_seqlens"],
+                "max_seqlen": attention_mask["max_seqlen"],
+            }
+            position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
+            save_for_recompute(packed_mask, position_ids, position_embeddings)
+            return (
+                inputs_embeds, packed_mask, position_ids, position_embeddings,
+                kwargs, labels, 0,
+            )
+
         seq_len = inputs_embeds.shape[1]
         ref_device = inputs_embeds.device
         if position_ids is None:
@@ -266,7 +295,14 @@ class Qwen3ForCausalLMWrappedLayer(nn.Module):
 
         # Route attention mask from dict using this layer's attention type.
         attention_type = getattr(self.layer, "attention_type", "full_attention")
-        if attention_type in causal_mask:
+        if is_packed_mask(causal_mask):
+            if attention_type != "full_attention":
+                raise NotImplementedError(
+                    f"Qwen3 layer {self.idx}: packed {attention_type} is not supported; "
+                    "use --no-packing"
+                )
+            attn_mask = causal_mask
+        elif attention_type in causal_mask:
             attn_mask = causal_mask[attention_type]
         elif attention_type == "full_attention":
             attn_mask = causal_mask.get("full_attention")

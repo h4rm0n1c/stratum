@@ -222,7 +222,7 @@ class Lfm25FlashAttention(Lfm2MoeAttention):
             except RuntimeError as exc:
                 raise RuntimeError(
                     f"{varlen_backend.name} failed for LFM2.5 layer {self.layer_idx}; "
-                    "not falling back to quadratic eager attention"
+                    f"not falling back to quadratic eager attention: {exc}"
                 ) from exc
 
             attn_output = attn_output.reshape(n_tot, -1)  # (total_tokens, n_heads * head_dim)
@@ -282,7 +282,7 @@ class Lfm25FlashAttention(Lfm2MoeAttention):
             except RuntimeError as exc:
                 raise RuntimeError(
                     f"{flash_backend.name} failed for LFM2.5 layer {self.layer_idx}; "
-                    "not falling back to quadratic eager attention"
+                    f"not falling back to quadratic eager attention: {exc}"
                 ) from exc
 
         if flash_backend is None:
