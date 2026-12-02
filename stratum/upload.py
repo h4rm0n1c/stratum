@@ -245,12 +245,42 @@ def _cache_path(cache_dir: Path, name: str) -> Path:
     return cache_dir / f"{digest}-{safe}.pt"
 
 
+NF4_CACHE_VERSION = 2
+
+
+def _build_global_name_fn(module: torch.nn.Module):
+    """Return ``global_name(local_name)`` for NF4 cache keys.
+
+    Stage and substage modules number their layers locally (``layers.0``,
+    ``layers.1``...). Keying the cache by those names made every substage
+    share one set of files, so most decoder layers loaded another layer's
+    weights. Wrapped layers carry their global index as ``idx``; map
+    ``<path>.layer.`` to ``model.layers.<idx>.``.
+    """
+    prefixes: list[tuple[str, str]] = []
+    for module_name, submodule in module.named_modules():
+        layer_idx = getattr(submodule, "idx", None)
+        if isinstance(layer_idx, int) and hasattr(submodule, "layer"):
+            prefix = f"{module_name}.layer." if module_name else "layer."
+            prefixes.append((prefix, f"model.layers.{layer_idx}."))
+
+    def global_name(name: str) -> str:
+        name = _canonical_param_name(name)
+        for prefix, global_prefix in prefixes:
+            if name.startswith(prefix):
+                return global_prefix + name[len(prefix):]
+        return name
+
+    return global_name
+
+
 def _load_payload_from_cache(
     path: Path,
     param: torch.nn.Parameter,
     *,
     blocksize: int,
     quant_type: str,
+    name: str,
 ) -> Optional[NF4Payload]:
     if not path.exists():
         return None
@@ -260,7 +290,8 @@ def _load_payload_from_cache(
         return None
 
     expected = {
-        "version": 1,
+        "version": NF4_CACHE_VERSION,
+        "name": name,
         "shape": tuple(param.shape),
         "dtype": _dtype_name(param.dtype),
         "blocksize": int(blocksize),
@@ -289,11 +320,12 @@ def _load_payload_from_cache(
     )
 
 
-def _save_payload_to_cache(path: Path, payload: NF4Payload) -> None:
+def _save_payload_to_cache(path: Path, payload: NF4Payload, *, name: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp")
     torch.save({
-        "version": 1,
+        "version": NF4_CACHE_VERSION,
+        "name": name,
         "shape": tuple(payload.shape),
         "dtype": _dtype_name(payload.dtype),
         "blocksize": int(payload.blocksize),
@@ -329,6 +361,7 @@ def prepare_nf4(
     Returns NF4Stats with tensors/bytes/cache counts.
     """
     stats = NF4Stats()
+    global_name = _build_global_name_fn(module)
     for name, param in module.named_parameters():
         if param.requires_grad:
             continue
@@ -345,10 +378,12 @@ def prepare_nf4(
             stats.payload_bytes += payload.payload_bytes
             continue
 
-        cache_path = _cache_path(Path(cache_dir), name) if cache_dir else None
+        cache_name = global_name(name)
+        cache_path = _cache_path(Path(cache_dir), cache_name) if cache_dir else None
         payload = (
             _load_payload_from_cache(
-                cache_path, param, blocksize=blocksize, quant_type=quant_type
+                cache_path, param, blocksize=blocksize, quant_type=quant_type,
+                name=cache_name,
             )
             if cache_path is not None
             else None
@@ -385,7 +420,7 @@ def prepare_nf4(
                 payload_bytes=_payload_bytes(quantized, q_state.absmax, q_state.code),
             )
             if cache_path:
-                _save_payload_to_cache(cache_path, payload)
+                _save_payload_to_cache(cache_path, payload, name=cache_name)
                 stats.cache_writes += 1
 
         setattr(param, NF4_ATTR, payload)
@@ -470,14 +505,20 @@ def _build_ckpt_key_fn(module: torch.nn.Module):
                 keys.append(f"model.language_model.{_stripped}")
                 keys.append(f"model.language_model.{_without_peft_base_layer(_stripped)}")
 
+        for _prefix, _global_prefix in _layer_prefixes:
+            if pname.startswith(_prefix):
+                # Parameters under a wrapped layer must only resolve through the
+                # layer's global index. Stage/substage modules number layers
+                # locally, so the raw name (``layers.1.layer.conv...``) would
+                # also match ``model.layers.1.conv...`` in the checkpoint and
+                # silently load another layer's weights.
+                _add(_global_prefix + pname[len(_prefix):])
+                _add("model.language_model." + _global_prefix.removeprefix("model.") + pname[len(_prefix):])
+                return list(dict.fromkeys(keys))
         _add(pname)
         if pname == "lm_head.weight":
             _add("model.embed_tokens.weight")
             _add("embed_tokens.weight")
-        for _prefix, _global_prefix in _layer_prefixes:
-            if pname.startswith(_prefix):
-                _add(_global_prefix + pname[len(_prefix):])
-                _add("model.language_model." + _global_prefix.removeprefix("model.") + pname[len(_prefix):])
         return list(dict.fromkeys(keys))
 
     return _ckpt_keys
@@ -878,6 +919,7 @@ def stream_load_and_quantize_module(
     cache_root = _Path(cache_dir) if cache_dir else None
     _owner_map = _build_param_owner_map(module)
     _ckpt_keys = _build_ckpt_key_fn(module)
+    _global_name = _build_global_name_fn(module)
 
     def _nf4_eligible(param: torch.nn.Parameter) -> bool:
         return (
@@ -909,9 +951,9 @@ def stream_load_and_quantize_module(
             source_bytes=int(param.numel() * param.element_size()),
             payload_bytes=_payload_bytes(quantized, q_state.absmax, q_state.code),
         )
-        cache_path = _cache_path(cache_root, name) if cache_root else None
+        cache_path = _cache_path(cache_root, _global_name(name)) if cache_root else None
         if cache_path:
-            _save_payload_to_cache(cache_path, payload)
+            _save_payload_to_cache(cache_path, payload, name=_global_name(name))
             stats.cache_writes += 1
             stats.cache_misses += 1
         setattr(param, NF4_ATTR, payload)
@@ -930,7 +972,8 @@ def stream_load_and_quantize_module(
         if cache_root is None:
             return False
         payload = _load_payload_from_cache(
-            _cache_path(cache_root, name), param, blocksize=blocksize, quant_type=quant_type,
+            _cache_path(cache_root, _global_name(name)), param, blocksize=blocksize,
+            quant_type=quant_type, name=_global_name(name),
         )
         if payload is None:
             return False
@@ -1468,6 +1511,7 @@ def prepare_nf4_from_cache(
     stats = NF4Stats()
     _owner_map = _build_param_owner_map(module)
 
+    _global_name = _build_global_name_fn(module)
     for name, param in module.named_parameters():
         if param.requires_grad:
             continue
@@ -1484,9 +1528,11 @@ def prepare_nf4_from_cache(
             stats.payload_bytes += payload.payload_bytes
             continue
 
-        cache_path = _cache_path(cache_root, name)
+        cache_name = _global_name(name)
+        cache_path = _cache_path(cache_root, cache_name)
         payload = _load_payload_from_cache(
             cache_path, param, blocksize=blocksize, quant_type=quant_type,
+            name=cache_name,
         )
         if payload is None:
             if verbose:

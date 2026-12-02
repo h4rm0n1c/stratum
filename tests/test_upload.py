@@ -162,7 +162,8 @@ class UploadLifecycleTests(unittest.TestCase):
         param = nn.Parameter(torch.ones(2, 2, dtype=torch.float16), requires_grad=False)
         cache_path = self._write_nf4_cache(
             {
-                "version": 1,
+                "version": 2,
+                "name": "model.layers.3.w",
                 "shape": (2, 2),
                 "dtype": "float16",
                 "blocksize": 128,
@@ -174,7 +175,7 @@ class UploadLifecycleTests(unittest.TestCase):
 
         self.assertIsNone(
             _load_payload_from_cache(
-                cache_path, param, blocksize=64, quant_type="nf4"
+                cache_path, param, blocksize=64, quant_type="nf4", name="model.layers.3.w"
             )
         )
 
@@ -182,7 +183,8 @@ class UploadLifecycleTests(unittest.TestCase):
         param = nn.Parameter(torch.ones(2, 2, dtype=torch.float16), requires_grad=False)
         cache_path = self._write_nf4_cache(
             {
-                "version": 1,
+                "version": 2,
+                "name": "model.layers.3.w",
                 "shape": (2, 2),
                 "dtype": "float16",
                 "blocksize": 64,
@@ -194,7 +196,7 @@ class UploadLifecycleTests(unittest.TestCase):
 
         with mock.patch("stratum.upload._pin_cpu", side_effect=lambda t: t):
             payload = _load_payload_from_cache(
-                cache_path, param, blocksize=64, quant_type="nf4"
+                cache_path, param, blocksize=64, quant_type="nf4", name="model.layers.3.w"
             )
 
         self.assertIsNotNone(payload)
@@ -202,6 +204,70 @@ class UploadLifecycleTests(unittest.TestCase):
         self.assertEqual(payload.quant_type, "nf4")
         self.assertEqual(payload.source_numel, 4)
         self.assertEqual(payload.source_bytes, 8)
+
+    def _exact_metadata(self, **overrides):
+        meta = {
+            "version": 2, "name": "model.layers.3.w", "shape": (2, 2), "dtype": "float16",
+            "blocksize": 64, "quant_type": "nf4", "source_numel": 4, "source_bytes": 8,
+        }
+        meta.update(overrides)
+        return meta
+
+    def test_nf4_cache_rejects_other_layers_payload(self):
+        param = nn.Parameter(torch.ones(2, 2, dtype=torch.float16), requires_grad=False)
+        cache_path = self._write_nf4_cache(self._exact_metadata(name="model.layers.0.w"))
+        self.assertIsNone(_load_payload_from_cache(
+            cache_path, param, blocksize=64, quant_type="nf4", name="model.layers.3.w"))
+
+    def test_nf4_cache_rejects_v1_files_without_names(self):
+        param = nn.Parameter(torch.ones(2, 2, dtype=torch.float16), requires_grad=False)
+        meta = self._exact_metadata(version=1)
+        del meta["name"]
+        cache_path = self._write_nf4_cache(meta)
+        self.assertIsNone(_load_payload_from_cache(
+            cache_path, param, blocksize=64, quant_type="nf4", name="model.layers.3.w"))
+
+    def test_cache_names_are_global_across_substages(self):
+        from stratum.upload import _build_global_name_fn, _cache_path
+
+        class Wrapped(nn.Module):
+            def __init__(self, idx):
+                super().__init__()
+                self.idx = idx
+                self.layer = nn.Linear(2, 2)
+
+        class Substage(nn.Module):
+            def __init__(self, first):
+                super().__init__()
+                self.layers = nn.ModuleList([Wrapped(first), Wrapped(first + 1)])
+
+        a, b = Substage(0), Substage(3)
+        names_a = [_build_global_name_fn(a)(n) for n, _ in a.named_parameters()]
+        names_b = [_build_global_name_fn(b)(n) for n, _ in b.named_parameters()]
+        self.assertIn("model.layers.0.weight", names_a)
+        self.assertIn("model.layers.4.bias", names_b)
+        root = Path("/tmp/cache")
+        self.assertFalse({_cache_path(root, n) for n in names_a} & {_cache_path(root, n) for n in names_b})
+
+    def test_wrapped_layer_checkpoint_keys_never_use_local_index(self):
+        from stratum.upload import _build_ckpt_key_fn
+
+        class Wrapped(nn.Module):
+            def __init__(self, idx):
+                super().__init__()
+                self.idx = idx
+                self.layer = nn.Module()
+                self.layer.conv = nn.Module()
+                self.layer.conv.inner = nn.Linear(2, 2)
+
+        class Substage(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([Wrapped(5), Wrapped(6)])
+
+        keys = _build_ckpt_key_fn(Substage())("layers.1.layer.conv.inner.weight")
+        self.assertIn("model.layers.6.conv.weight", keys)
+        self.assertFalse([k for k in keys if "layers.1." in k], keys)
 
     def _write_nf4_cache(self, metadata):
         path = self.enterContext(_TempPath()).path / "weight.pt"
