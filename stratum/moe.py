@@ -111,13 +111,20 @@ def _call_router(router: nn.Module, flat_hidden: torch.Tensor, hidden_states: to
             if (
                 isinstance(item, torch.Tensor)
                 and item.ndim >= 2
+                and item.is_floating_point()
                 and num_experts is not None
                 and int(item.shape[-1]) == num_experts
             ):
                 output = item
                 break
         else:
-            output = output[-1]
+            # Qwen-style gates return (logits, scores, indices). Without
+            # weight metadata the supported convention is logits first;
+            # choosing the final integer indices corrupts REAP observations.
+            first = output[0] if output else None
+            if not (isinstance(first, torch.Tensor) and first.ndim >= 2 and first.is_floating_point()):
+                raise ValueError("router tuple must expose floating-point logits first or declare its expert dimension")
+            output = first
     return output.reshape(-1, output.shape[-1])
 
 

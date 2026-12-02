@@ -5,10 +5,29 @@ import unittest
 import torch
 import torch.nn as nn
 
-from stratum.moe import load_balancing_loss_func, patch_moe_block_for_router_logits, pop_router_logits
+from stratum.moe import _call_router, load_balancing_loss_func, patch_moe_block_for_router_logits, pop_router_logits
 
 
 class MoePatchTests(unittest.TestCase):
+    def test_router_expert_dimension_does_not_select_integer_indices(self):
+        class Gate(nn.Module):
+            out_features = 2
+
+            def forward(self, hidden):
+                return torch.zeros(hidden.shape[0], 2, dtype=torch.long), hidden[:, :2]
+
+        hidden = torch.randn(3, 4)
+        self.assertTrue(torch.equal(_call_router(Gate(), hidden, hidden), hidden[:, :2]))
+
+    def test_router_without_logit_metadata_rejects_indices_only_tuple(self):
+        class Gate(nn.Module):
+            def forward(self, hidden):
+                return (torch.zeros(hidden.shape[0], 2, dtype=torch.long),)
+
+        hidden = torch.randn(3, 4)
+        with self.assertRaisesRegex(ValueError, "floating-point logits"):
+            _call_router(Gate(), hidden, hidden)
+
     def test_each_patched_block_keeps_its_own_forward(self):
         class Lfm2MoeSparseMoeBlock(nn.Module):
             def __init__(self, offset):
