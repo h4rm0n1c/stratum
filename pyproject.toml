@@ -27,6 +27,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mlflow = ["mlflow>=2.0"]
+tokenization = ["gigatoken>=0.11,<0.12"]
 
 [project.urls]
 homepage = "https://github.com/h4rm0n1c/stratum"
