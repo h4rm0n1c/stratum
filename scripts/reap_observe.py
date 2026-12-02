@@ -27,6 +27,7 @@ from stratum.reap import (
     write_router_stats,
 )
 from stratum.utils import get_device_info
+from stratum.data.calibration_selection import select_calibration_rows
 
 
 def init_empty_weights_context():
@@ -39,33 +40,15 @@ def init_empty_weights_context():
 
 
 class PretokJsonlDataset(torch.utils.data.Dataset):
-    def __init__(self, path: str, max_seq_len: int, num_samples: int):
-        self.rows = []
-        self.counts_by_source: dict[str, int] = {}
-        self.counts_by_bucket: dict[str, int] = {}
-        self.skipped_too_long = 0
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                n = len(row["input_ids"])
-                if max_seq_len and n > max_seq_len:
-                    self.skipped_too_long += 1
-                    continue
-                source = str(row.get("source") or row.get("magpie", {}).get("source") or "unknown")
-                bucket = str(row.get("bucket") or row.get("magpie", {}).get("bucket") or "unknown")
-                self.counts_by_source[source] = self.counts_by_source.get(source, 0) + 1
-                self.counts_by_bucket[bucket] = self.counts_by_bucket.get(bucket, 0) + 1
-                self.rows.append({
-                    "input_ids": row["input_ids"],
-                    "attention_mask": row.get("attention_mask", [1] * n),
-                    "labels": row.get("labels", [-100] * n),
-                })
-                if num_samples and len(self.rows) >= num_samples:
-                    break
-        if not self.rows:
-            raise RuntimeError(f"no calibration rows loaded from {path}")
+    def __init__(self, path: str, max_seq_len: int, num_samples: int, seed: str = "stratum-reap-v1"):
+        selected, self.selection = select_calibration_rows(Path(path), max_length=max_seq_len,
+                                                          num_samples=num_samples, seed=seed)
+        self.rows = [{"input_ids": row["input_ids"],
+                      "attention_mask": row.get("attention_mask", [1] * len(row["input_ids"])),
+                      "labels": row.get("labels", [-100] * len(row["input_ids"]))} for row in selected]
+        self.counts_by_source = self.selection["counts_by_source"]
+        self.counts_by_bucket = self.selection["counts_by_bucket"]
+        self.skipped_too_long = self.selection["skipped"].get("too_long", 0)
 
     def __len__(self):
         return len(self.rows)
@@ -118,6 +101,7 @@ def main() -> None:
     ap.add_argument("--max-seq-len", type=int, default=8192)
     ap.add_argument("--batch-size", type=int, default=1)
     ap.add_argument("--num-samples", type=int, default=4096)
+    ap.add_argument("--sample-seed", default="stratum-reap-v1")
     ap.add_argument("--router-topk-capture", type=int, default=8)
     ap.add_argument("--nf4-cache-dir", default="/workspace/cache/nf4-frozen")
     ap.add_argument("--nf4-min-numel", type=int, default=4096)
@@ -247,7 +231,7 @@ def main() -> None:
     pipeline.eval()
 
     input_device = pipeline.stages[0].device_id if pipeline.stages else args.device_ids[0]
-    ds = PretokJsonlDataset(args.data, args.max_seq_len, args.num_samples)
+    ds = PretokJsonlDataset(args.data, args.max_seq_len, args.num_samples, args.sample_seed)
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=False, collate_fn=collate_one, num_workers=0)
 
     event({"event": "reap_observe_forward_start", "rows": len(ds)})
@@ -316,6 +300,7 @@ def main() -> None:
         "data_counts_by_source": ds.counts_by_source,
         "data_counts_by_bucket": ds.counts_by_bucket,
         "data_skipped_too_long": ds.skipped_too_long,
+        "data_selection": ds.selection,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     event(manifest)
