@@ -392,7 +392,9 @@ Source: `train_lfm25_roundpipe_lora.py:120-298`
   `cu_seqlens` arrived as zeros. Mask/position/label moves used plain `.to()`,
   which enables peer DMA regardless of `HostStagingPool`. All cross-GPU moves
   now follow `stratum/peer.py` (`--p2p auto|on|off`); `auto` host-stages GPUs
-  in a translating IOMMU group. Untested on the reporter's host so far.
+  in a translating IOMMU group. Verified on the reporter's host: `auto`
+  host-stages under DMA-FQ (6-stage run clean), and `iommu=pt` makes peer
+  copies work; no measurable speed difference (23.67 vs 23.60 s/step).
 - [x] LFM2.5 near-random loss (2026-12-03). Two bugs, both present since the
   initial commit, so the June "baseline" (10.56) was never training:
   1. The postfix looked for `output_norm`/`norm` and silently skipped the

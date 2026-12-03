@@ -1043,6 +1043,19 @@ zeros, and every GPU needed a node reboot (Xid 154). Reported by @an80sPWNstar
 in issue #2. `scripts/doctor.py` prints each GPU's PCI address, IOMMU
 translation type, and which pairs Stratum will copy directly.
 
+Verified by @an80sPWNstar on that host (3090 + 5 P100, Qwen3-4B NF4, seq
+4096, 12 steps, 2026-12-03):
+
+- Normal boot (IOMMU `DMA-FQ`): `auto` host-stages every pair; the 6-stage
+  run that crashed twice finished with no faults. CUDA samples'
+  `p2pBandwidthLatencyTest` alone produced hundreds of `IO_PAGE_FAULT`s and
+  ~49 ms P2P write latency, so the faults are the host, not Stratum.
+- `iommu=pt`: `auto` and `on` use peer copies between P100s; 2-stage and
+  6-stage runs were clean. P2P latency dropped to ~2 µs.
+- Speed: 23.67 s/step host-staged vs 23.60 s/step peer for 6 stages. Boundary
+  transfers are not the bottleneck here, so host staging costs nothing
+  measurable.
+
 The host-staged fallback is adapted from Harri's TurboQuant llama.cpp work:
 `/home/harri/turboquant-work/llama-cpp-turboquant/ggml/src/ggml-cuda/ggml-cuda.cu`,
 specifically `ggml_cuda_copy_across_devices()` and
