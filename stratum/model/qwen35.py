@@ -580,6 +580,7 @@ class Qwen35ForCausalLMPostfix(nn.Module):
         return CausalLMOutputWithPast(loss=loss)
 
 
+@register("qwen3.8")  # Qwen3.8 dense uses the Qwen3.5 architecture (qwen3_5)
 @register("qwen3.5")
 class Qwen35Arch(ModelArch):
     def get_num_layers(self, config):

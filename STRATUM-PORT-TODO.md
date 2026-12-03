@@ -208,7 +208,15 @@ The remaining open items are a narrow tail:
     reset active, MoE packed-mode working, flash_attn_varlen_func dispatched.
     LFM2.5 is a fully supported packing target.
 
-    Remaining: container smoke of multi-sample Qwen35 packed training.
+    Qwen3.5 / Qwen3.8 packing (2026-12-03): the "Qwen35 has the wiring" note
+    was wrong. The layer wrapper read `attention_type` (HF uses `layer_type`),
+    so all 48 Gated DeltaNet layers received the packed mask and crashed. The
+    packed full-attention path also applied RoPE to (tokens, heads, dim) and
+    skipped the output reshape before gating. Fixed: DeltaNet layers get a
+    packing forward (`stratum/model/packed_linear_attention.py`: causal_conv1d
+    `seq_idx` plus fla `cu_seqlens`, per-sequence fallback otherwise). Six
+    sequences packed into one row reproduce plain-HF weighted loss exactly
+    (2.2992 on V100 and 3080; NF4 2.5245 == NF4-simulated HF).
 
 6. **[x] Host RAM management for LFM2.5** (updated 2026-07-01 — now default): `release_cached_memory()` in
     `stratum/utils.py` calls `gc.collect()` + glibc `malloc_trim(0)` to return
@@ -268,8 +276,8 @@ clipping behavior in the full LFM2.5 training loop.
 
 Next practical work:
 
-1. **Qwen35 packed training container smoke** — LFM2.5 packing is end-to-end
-   validated; Qwen35 has the wiring but needs a real heterogeneous hardware smoke.
+1. **[x] Qwen35 packed training** — validated 2026-12-03 against plain HF
+   (see item 5). Still open: a 2-GPU heterogeneous Qwen3.5/3.8 smoke.
 
 2. **Qwen35 low-RSS NF4 build** — same: wired, not yet smoked.
 

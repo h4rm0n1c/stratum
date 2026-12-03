@@ -187,6 +187,15 @@ eager path recorded no stats, so QK-Clip silently never clipped.
   fix, step-1 loss matches plain HF on the same row. Delete pre-v2 NF4
   caches: they may contain other layers' weights. Cache files are now
   keyed and verified by global parameter name.
+- **Qwen3.5 / Qwen3.8.** Qwen3.8 dense (e.g. `Qwen/Qwen3.8-27B`) is the
+  Qwen3.5 architecture (`qwen3_5`) with new weights; its config's
+  `output_gate_type: swish` only names the existing Gated DeltaNet norm gate.
+  Use `--model qwen3.8` (alias of `qwen3.5`). `Qwen/Qwen3.5-0.8B` is the
+  development model. Unpacked, packed (six sequences per row) and NF4 step-1
+  losses match plain HF on the same rows. Packed training needed a
+  Gated DeltaNet packing forward and fixes to the layer-type lookup and the
+  packed attention RoPE/gating; before that, Qwen3.5 only ran with
+  `--no-packing`.
 - **Blocked postfix loss** sums per-token cross-entropy in fp32. The fp16
   block sum overflowed and logged `loss: inf` (finite gradients) on LFM2.5.
 
