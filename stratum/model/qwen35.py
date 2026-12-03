@@ -32,6 +32,7 @@ from stratum.context import (
     save_for_recompute,
 )
 from stratum.attention_backend import AttentionBackend, select_attention_backend
+from stratum.model.packed_linear_attention import patch_gated_deltanet_for_packing
 from stratum.qk_clip import flash_attention_with_qk_clip_stats, record_qk_clip_stats
 from stratum.moe import (
     load_balancing_loss_func,
@@ -111,7 +112,16 @@ class Qwen35FlashAttention(Qwen3_5Attention):
             )
             value_states = self.v_proj(hidden_states).view(n_tot, -1, self.head_dim)
 
-            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+            # HF RoPE expects (batch, heads, seq, dim); packed tensors are
+            # (tokens, heads, dim) with cos/sin shaped (1, tokens, rot_dim).
+            q4, k4 = apply_rotary_pos_emb(
+                query_states.unsqueeze(0).transpose(1, 2),
+                key_states.unsqueeze(0).transpose(1, 2),
+                cos, sin,
+            )
+            query_states = q4.transpose(1, 2).squeeze(0).contiguous()
+            key_states = k4.transpose(1, 2).squeeze(0).contiguous()
+            value_states = value_states.contiguous()
 
             varlen_backend = self._select_varlen_flash_backend(hidden_states.device)
             if varlen_backend is None:
@@ -150,6 +160,7 @@ class Qwen35FlashAttention(Qwen3_5Attention):
                     f"not falling back to quadratic eager attention: {exc}"
                 ) from exc
 
+            attn_output = attn_output.reshape(n_tot, -1)  # (tokens, heads * head_dim)
             attn_output = attn_output * torch.sigmoid(gate)
             attn_output = self.o_proj(attn_output)
             return attn_output, None
@@ -387,10 +398,16 @@ class Qwen35ForCausalLMWrappedLayer(nn.Module):
             isinstance(causal_mask, dict)
             and "cu_seqlens" in causal_mask
         )
-        attention_type = getattr(self.layer, "attention_type", "full_attention")
-        if _is_packed and attention_type == "full_attention":
-            # Pass the packed cu_seqlens dict so flash_attn_varlen_func is
-            # selected in Qwen35FlashAttention.forward.
+        # HF Qwen3.5 decoder layers name this ``layer_type``; reading only
+        # ``attention_type`` treated every Gated DeltaNet layer as full attention.
+        attention_type = (
+            getattr(self.layer, "attention_type", None)
+            or getattr(self.layer, "layer_type", None)
+            or "full_attention"
+        )
+        if _is_packed:
+            # Full attention selects flash varlen in Qwen35FlashAttention; Gated
+            # DeltaNet layers use the packing forward (seq_idx / cu_seqlens).
             attn_mask = causal_mask
         elif attention_type in causal_mask:
             attn_mask = causal_mask[attention_type]
@@ -609,6 +626,9 @@ class Qwen35Arch(ModelArch):
         fwl = kwargs.get("flash_window_left", -1)
         fwr = kwargs.get("flash_window_right", 0)
         window_size = (fwl, fwr) if fwl >= 0 else None
+        n_linear = patch_gated_deltanet_for_packing(core)
+        if n_linear > 0:
+            vwrite(f"Gated DeltaNet packing forward: {n_linear} layers")
         _patch_qwen35_attention(
             core,
             layer_indices=flash_layer_indices,

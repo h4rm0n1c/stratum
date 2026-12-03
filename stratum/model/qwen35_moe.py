@@ -14,6 +14,7 @@ import torch.nn as nn
 
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeAttention
 
+from stratum.model.packed_linear_attention import patch_gated_deltanet_for_packing
 from stratum.model.registry import ModelArch, register
 from stratum.model.mlp_opt import apply_mlp_optimizations
 from stratum.output import vwrite
@@ -155,6 +156,9 @@ class Qwen35MoeArch(ModelArch):
             mlp_token_chunk_size=kwargs.get("mlp_token_chunk_size", 0),
         )
 
+        n_linear = patch_gated_deltanet_for_packing(text_model)
+        if n_linear > 0:
+            vwrite(f"Gated DeltaNet packing forward: {n_linear} layers")
         n_packing = patch_moe_block_for_packing(text_model)
         if n_packing > 0:
             vwrite(f"Qwen3.5-MoE packing wrapper: {n_packing} sparse MoE blocks wrapped")
