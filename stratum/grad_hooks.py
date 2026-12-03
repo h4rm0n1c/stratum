@@ -3,6 +3,7 @@
 import torch
 
 from stratum.host_staging import HostStagingPool
+from stratum.peer import to_device
 
 
 def make_boundary_hook(
@@ -26,5 +27,5 @@ def make_boundary_hook(
                 dst_device=prev_device,
                 src_device=next_device,
             )
-        return grad.to(f"cuda:{prev_device}")
+        return to_device(grad, f"cuda:{prev_device}", non_blocking=False)
     return hook

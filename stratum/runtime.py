@@ -17,6 +17,7 @@ import torch
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
 from stratum.context import RecomputeCtx
+from stratum.peer import to_device
 from stratum.timing import IterLayerTimer, TimingRecorder
 
 
@@ -38,7 +39,7 @@ class CapturedInput:
             if device is None or requires_grad is None:
                 continue
             if item.device != device:
-                item = item.detach().to(device, non_blocking=True)
+                item = to_device(item.detach(), device, non_blocking=True)
                 item.requires_grad_(requires_grad)
                 self.flat[idx] = item
         return tree_unflatten(self.flat, self.spec)

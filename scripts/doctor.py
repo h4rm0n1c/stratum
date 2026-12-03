@@ -54,6 +54,19 @@ def main() -> int:
                 peer_access[f"{src}->{dst}"] = f"error: {exc}"
     report["peer_access"] = peer_access
 
+    from stratum.peer import iommu_translation_type, p2p_mode, pci_address, peer_copy_allowed
+    report["p2p_mode"] = p2p_mode()
+    report["iommu"] = {
+        str(idx): {"pci": pci_address(idx), "translation": iommu_translation_type(idx)}
+        for idx in range(torch.cuda.device_count())
+    }
+    report["peer_copies_used"] = {
+        f"{src}->{dst}": peer_copy_allowed(src, dst)
+        for src in range(torch.cuda.device_count())
+        for dst in range(torch.cuda.device_count())
+        if src != dst
+    }
+
     imports = {}
     for name in (
         "transformers",

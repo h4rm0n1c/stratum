@@ -21,6 +21,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from stratum.peer import to_device
+
 
 def _collect_moe_block_types() -> list:
     """Return available MoE block types from installed transformers."""
@@ -489,7 +491,7 @@ def load_balancing_loss_func(
 
     compute_device = router_logits[0].device
     concatenated_logits = torch.cat(
-        [layer_gate.to(compute_device) for layer_gate in router_logits],
+        [to_device(layer_gate, compute_device, non_blocking=False) for layer_gate in router_logits],
         dim=0,
     )
     routing_weights = F.softmax(concatenated_logits, dim=-1)
@@ -500,13 +502,13 @@ def load_balancing_loss_func(
         tokens_per_expert = torch.mean(expert_mask.float(), dim=0)
         router_prob_per_expert = torch.mean(routing_weights, dim=0)
     else:
+        attention_mask = to_device(attention_mask, compute_device, non_blocking=False)
         batch_size, sequence_length = attention_mask.shape
         num_hidden_layers = concatenated_logits.shape[0] // (batch_size * sequence_length)
         expert_attention_mask = (
             attention_mask[None, :, :, None, None]
             .expand((num_hidden_layers, batch_size, sequence_length, top_k, num_experts))
             .reshape(-1, top_k, num_experts)
-            .to(compute_device)
         )
         tokens_per_expert = torch.sum(
             expert_mask.float() * expert_attention_mask,
@@ -516,7 +518,6 @@ def load_balancing_loss_func(
             attention_mask[None, :, :, None]
             .expand((num_hidden_layers, batch_size, sequence_length, num_experts))
             .reshape(-1, num_experts)
-            .to(compute_device)
         )
         router_prob_per_expert = torch.sum(
             routing_weights * router_per_expert_attention_mask,

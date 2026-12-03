@@ -24,6 +24,7 @@ from contextlib import nullcontext
 import itertools
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -257,6 +258,10 @@ def main():
                          "mirrors RoundPipe's guess_split_spec). Default uses fixed-tensor path.")
     ap.add_argument("--no-packing", action="store_true",
                     help="Disable sample packing (padding-free training). Packing is on by default.")
+    ap.add_argument("--p2p", choices=["auto", "on", "off"], default=None,
+                    help="Direct GPU-to-GPU copies. auto (default) uses them only when the driver "
+                         "reports peer access and no GPU is behind a translating IOMMU; off always "
+                         "stages through host memory. Sets STRATUM_P2P.")
     ap.add_argument("--no-nf4", action="store_true",
                     help="Disable NF4 frozen weight compression (FP16 direct upload)")
     ap.add_argument("--nf4-scope", default="all", choices=["all", "layers"],
@@ -362,6 +367,8 @@ def main():
                     help="Experimental scheduler hint: floor transformer layer size "
                          "after NF4 prep to force smaller stages.")
     args = ap.parse_args()
+    if args.p2p is not None:
+        os.environ["STRATUM_P2P"] = args.p2p
 
     # Activate verbose diagnostics before anything emits.
     set_verbose(args.verbose)

@@ -8,12 +8,13 @@ Primary source functions:
 - ggml_cuda_copy2d_across_devices
 
 Three paths, tried in order:
-1. Peer access  -> cudaMemcpyPeerAsync  (direct GPU→GPU, fastest)
+1. Peer access  -> cudaMemcpyPeerAsync  (direct GPU→GPU, when stratum.peer allows it)
 2. Host-staged  -> D2H->sync->H2D       (pinned buffer, works on all setups)
 3. 2D strided  -> host-staged batch     (split mul_mat output, not used here)
 """
 
 import torch
+from stratum.peer import peer_copy_allowed
 from stratum.transfer import async_d2h, async_h2d
 from stratum.utils import log_debug_event, log_event
 
@@ -29,13 +30,8 @@ def _typed_buffer_view(buffer: torch.Tensor, dtype: torch.dtype, numel: int) -> 
 
 
 def _has_peer_access(dev_a: int, dev_b: int) -> bool:
-    """Check if device A can directly access device B memory."""
-    if not torch.cuda.is_available():
-        return False
-    try:
-        return torch.cuda.can_device_access_peer(dev_a, dev_b)
-    except RuntimeError:
-        return False
+    """Whether the direct GPU-to-GPU path may be used (see stratum.peer)."""
+    return peer_copy_allowed(dev_a, dev_b)
 
 
 class HostStagingPool:

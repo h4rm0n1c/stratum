@@ -386,6 +386,13 @@ Source: `train_lfm25_roundpipe_lora.py:120-298`
   baseline guard prevents eroding adapters on heads whose base-model logits
   exceed the threshold.
 - [x] Blocked postfix loss fp16 sum overflow (`loss: inf`) fixed.
+- [x] Peer-copy policy (issue #2, @an80sPWNstar, 2026-12-03). 3090 + 5 P100
+  on a Threadripper PRO with the AMD IOMMU translating: the first P100→P100
+  boundary faulted (AMD-Vi IO_PAGE_FAULT, Xid 31, Xid 154 on every GPU) and
+  `cu_seqlens` arrived as zeros. Mask/position/label moves used plain `.to()`,
+  which enables peer DMA regardless of `HostStagingPool`. All cross-GPU moves
+  now follow `stratum/peer.py` (`--p2p auto|on|off`); `auto` host-stages GPUs
+  in a translating IOMMU group. Untested on the reporter's host so far.
 - [x] LFM2.5 near-random loss (2026-12-03). Two bugs, both present since the
   initial commit, so the June "baseline" (10.56) was never training:
   1. The postfix looked for `output_norm`/`norm` and silently skipped the

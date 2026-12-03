@@ -196,6 +196,10 @@ eager path recorded no stats, so QK-Clip silently never clipped.
   Gated DeltaNet packing forward and fixes to the layer-type lookup and the
   packed attention RoPE/gating; before that, Qwen3.5 only ran with
   `--no-packing`.
+- **Peer copies behind an IOMMU.** Cross-GPU moves outside `HostStagingPool`
+  used plain `.to()`, which made PyTorch enable peer DMA. With `--p2p auto`
+  (default) GPUs behind a translating IOMMU are host-staged instead. See
+  Boundary Transfer.
 - **Blocked postfix loss** sums per-token cross-entropy in fp32. The fp16
   block sum overflowed and logged `loss: inf` (finite gradients) on LFM2.5.
 
@@ -1013,10 +1017,31 @@ The first device always hosts the prefix (embed_tokens) plus its assigned layers
 When stages are on different devices, `HostStagingPool` transfers activations
 between them:
 
-1. **P2P path** (both GPUs support peer access): `cudaMemcpyPeerAsync` — direct
-   GPU→GPU copy through NVLink/NVSwitch. Fastest.
+1. **P2P path** (peer copies allowed, see below): direct GPU→GPU copy over
+   NVLink or PCIe. Fastest.
 2. **Host-staged path** (no P2P): D2H on source → pinned buffer → H2D on
    destination. Each pool instance handles one boundary.
+
+**Peer copy policy (`stratum/peer.py`).** PyTorch turns on CUDA peer access
+the first time it copies between two GPUs whose driver reports it, so a plain
+`tensor.to("cuda:N")` is a peer DMA. All of Stratum's cross-GPU moves (boundary
+activations and gradients, the packed `cu_seqlens` mask, position ids and
+embeddings, labels, router logits and aux losses) go through `HostStagingPool`
+or `stratum.peer.to_device`, which follow one policy set by `--p2p` /
+`STRATUM_P2P`:
+
+| Mode | Behavior |
+|---|---|
+| `auto` (default) | Peer copies only if the driver reports access in both directions and neither GPU's IOMMU group translates DMA (`DMA` / `DMA-FQ`); otherwise host-staged |
+| `off` | Always host-staged |
+| `on` | Peer copies whenever the driver reports access, IOMMU or not |
+
+Why `auto` checks the IOMMU: on a Threadripper PRO with the AMD IOMMU in
+translation mode (no `iommu=pt`), the driver reported P100↔P100 peer access but
+peer DMA faulted (AMD-Vi `IO_PAGE_FAULT`, Xid 31), the packed mask arrived as
+zeros, and every GPU needed a node reboot (Xid 154). Reported by @an80sPWNstar
+in issue #2. `scripts/doctor.py` prints each GPU's PCI address, IOMMU
+translation type, and which pairs Stratum will copy directly.
 
 The host-staged fallback is adapted from Harri's TurboQuant llama.cpp work:
 `/home/harri/turboquant-work/llama-cpp-turboquant/ggml/src/ggml-cuda/ggml-cuda.cu`,
@@ -1151,6 +1176,7 @@ model = PeftModel.from_pretrained(base_model, "./checkpoint-5000")
 | `--no-packing` | False | Disable sample packing (packing is ON by default: concatenate variable-length samples into 1D sequences with per-segment position IDs, eliminating wasted compute on padding tokens) |
 | `--checkpoint-decoder-layer` | True | Activation checkpointing per decoder layer |
 | `--no-nf4` | False | Disable NF4 frozen weight compression (FP16 direct upload) |
+| `--p2p` | `auto` | Direct GPU→GPU copies: `auto`, `on` or `off` (sets `STRATUM_P2P`; see Boundary Transfer) |
 | `--nf4-scope` | `all` | NF4 prep scope: `all` includes prefix/stages/postfix; `layers` matches qz-roundpipe layers-only prep for large Qwen embedding/head tensors |
 | `--no-low-rss-nf4-build` | False | Disable low-RSS NF4 build (low-RSS is ON by default: build the HF skeleton on meta and stream checkpoint tensors during NF4 preparation instead of loading the full FP16 model into host RAM) |
 | `--nf4-min-numel` | 4096 | Minimum frozen 2D parameter elements to NF4-quantize |

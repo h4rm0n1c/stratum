@@ -11,6 +11,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from stratum.assign import assign_layers_to_devices
 from stratum.stage import DeviceStage
 from stratum.host_staging import HostStagingPool
+from stratum.peer import to_device
 from stratum.grad_hooks import make_boundary_hook
 from stratum.upload import NF4Prefetch, ensure_prefetched_weights, ensure_weights, free_weights, prefetch_weights, restore_module_buffers, snapshot_module_buffers
 from stratum.timing import IterLayerTimer, ModelLayerTimer, TimingRecorder
@@ -22,7 +23,7 @@ from stratum.scheduler import ModelExecutePlan, ModelTracker
 
 def _move_tensor_tree(value: Any, device: torch.device | str) -> Any:
     if torch.is_tensor(value):
-        return value.to(device, non_blocking=True)
+        return to_device(value, device, non_blocking=True)
     if isinstance(value, dict):
         return {key: _move_tensor_tree(item, device) for key, item in value.items()}
     if isinstance(value, tuple):
@@ -753,7 +754,7 @@ class StratumPipeline(nn.Module):
                 # by the postfix on the last device).
                 labels = tuple_data[5]
                 if labels is not None:
-                    labels = labels.to(device, non_blocking=True)
+                    labels = to_device(labels, device, non_blocking=True)
 
                 # Rebuild tuple with transferred tensors
                 tuple_data = (hidden, causal_mask, pos_ids, pos_emb,
@@ -1016,7 +1017,7 @@ class StratumPipeline(nn.Module):
 
         # Ensure hidden state is on the correct device for postfix
         if tuple_data[0].is_cuda and tuple_data[0].device.index != last_device:
-            hidden = tuple_data[0].to(f"cuda:{last_device}")
+            hidden = to_device(tuple_data[0], f"cuda:{last_device}", non_blocking=False)
             tuple_data = (hidden,) + tuple_data[1:]
 
         with self._time("postfix_forward", device_id=last_device):
@@ -1106,10 +1107,10 @@ class StratumPipeline(nn.Module):
         # Move to input device if needed
         input_device = self.stages[0].device_id if self.stages else 0
         if not input_ids.is_cuda or input_ids.device.index != input_device:
-            input_ids = input_ids.to(f"cuda:{input_device}", non_blocking=True)
+            input_ids = to_device(input_ids, f"cuda:{input_device}", non_blocking=True)
         if not attention_mask.is_cuda or attention_mask.device.index != input_device:
-            attention_mask = attention_mask.to(f"cuda:{input_device}", non_blocking=True)
+            attention_mask = to_device(attention_mask, f"cuda:{input_device}", non_blocking=True)
         if not labels.is_cuda or labels.device.index != input_device:
-            labels = labels.to(f"cuda:{input_device}", non_blocking=True)
+            labels = to_device(labels, f"cuda:{input_device}", non_blocking=True)
 
         return self(input_ids, attention_mask=attention_mask, labels=labels)

@@ -21,6 +21,7 @@ from transformers.masking_utils import create_causal_mask, create_sliding_window
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from stratum.model.registry import ModelArch, register
+from stratum.peer import to_device
 from stratum.model.mlp_opt import apply_mlp_optimizations
 from stratum.output import vprint, vwrite
 from stratum.model.blocked_loss import BlockedPostfixCausalLMLoss
@@ -745,7 +746,7 @@ class LFM25ForCausalLMPostfix(nn.Module):
                     top_k=self.num_experts_per_tok,
                 )
                 if loss is not None:
-                    loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
+                    loss = loss + self.router_aux_loss_coef * to_device(aux_loss, loss.device, non_blocking=False)
                 elif aux_loss.requires_grad:
                     loss = self.router_aux_loss_coef * aux_loss
 
