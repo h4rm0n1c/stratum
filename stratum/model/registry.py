@@ -189,7 +189,7 @@ class ModelArch:
                 # each param, quantize cache misses inline, load small non-NF4
                 # params as FP16.  Peak RSS = accumulated NF4 payloads + one
                 # FP16 tensor rather than the entire module in FP16.
-                from stratum.upload import stream_load_and_quantize_module
+                from stratum.upload import load_persistent_buffers, stream_load_and_quantize_module
                 from stratum.utils import release_cached_memory as _rcm
                 _hf_name = _resolve_hf_source()
                 for idx, _mod in enumerate(nf4_modules):
@@ -204,6 +204,7 @@ class ModelArch:
                     )
                     if _stats is None:
                         raise RuntimeError(f"stream NF4 build failed for module {idx}")
+                    load_persistent_buffers(_mod, _hf_name, verbose=verbose)
                     _rcm()
                 if verbose:
                     vwrite("  stream NF4 build: all modules processed")

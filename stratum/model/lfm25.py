@@ -78,9 +78,12 @@ class Lfm25ShortConvPacked(nn.Module):
         **kwargs: Any,
     ) -> torch.Tensor:
         if hidden_states.dim() == 2:
-            # Move seq_idx to the same device as the hidden states.
+            # causal_conv1d needs seq_idx as (batch, seqlen) int32 on the
+            # same device; packing produces a 1-D (total_tokens,) tensor.
             if seq_idx is not None:
-                seq_idx = seq_idx.to(hidden_states.device)
+                if seq_idx.dim() == 1:
+                    seq_idx = seq_idx.unsqueeze(0)
+                seq_idx = seq_idx.to(hidden_states.device, torch.int32).contiguous()
             # Pass attention_mask=None in packed mode: the HF kernel calls
             # apply_mask_to_padding_states(x, mask) which does mask.shape —
             # but in packed mode mask is our cu_seqlens dict, not a tensor.

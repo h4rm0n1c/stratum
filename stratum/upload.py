@@ -1600,6 +1600,79 @@ def _build_param_owner_map(
     return pmap
 
 
+def checkpoint_tensor_files(hf_model_name: str) -> dict[str, str]:
+    """Map every tensor name in a HF safetensors checkpoint to its local file."""
+    import json as _json
+    import struct as _struct
+    from transformers.utils.hub import cached_file as _cached_file
+
+    try:
+        index = _cached_file(hf_model_name, "model.safetensors.index.json", cache_dir=None)
+    except OSError:
+        index = None
+    if index and Path(index).exists():
+        weight_map = _json.loads(Path(index).read_text())["weight_map"]
+        files = {f: _cached_file(hf_model_name, f, cache_dir=None) for f in sorted(set(weight_map.values()))}
+        return {k: str(files[f]) for k, f in weight_map.items()}
+    single = _cached_file(hf_model_name, "model.safetensors", cache_dir=None)
+    with open(single, "rb") as fh:
+        header = _json.loads(fh.read(_struct.unpack("<Q", fh.read(8))[0]))
+    return {k: str(single) for k in header if k != "__metadata__"}
+
+
+@torch.no_grad()
+def load_persistent_buffers(module: torch.nn.Module, hf_model_name: str, *, verbose: bool = True) -> int:
+    """Copy every persistent buffer stored in the checkpoint into *module*.
+
+    The streaming (meta-device) build loads parameters only. Buffers keep their
+    constructor values, which is wrong for trained buffers such as LFM2-MoE's
+    router ``expert_bias``: left at zero, tokens route to different experts.
+    Returns the number of buffers loaded.
+    """
+    from safetensors import safe_open
+
+    ckpt_keys = _build_ckpt_key_fn(module)
+    files = checkpoint_tensor_files(hf_model_name)
+    # Wrappers such as CheckpointedModule report an inner module's buffers
+    # under their own names (so checkpoint keys resolve), so update the
+    # tensor in place, or, for meta buffers, every module that really owns it.
+    owners: dict[int, list[tuple[torch.nn.Module, str]]] = {}
+    for _, owner in module.named_modules():
+        for bname, buf in owner._buffers.items():
+            if buf is not None:
+                owners.setdefault(id(buf), []).append((owner, bname))
+    by_file: dict[str, list[tuple[torch.Tensor, str]]] = {}
+    missing: list[str] = []
+    for full, buf in module.named_buffers():
+        entries = owners.get(id(buf), [])
+        if not entries or all(b in o._non_persistent_buffers_set for o, b in entries):
+            continue
+        key = next((k for k in ckpt_keys(full) if k in files), None)
+        if key is None:
+            missing.append(full)
+            continue
+        by_file.setdefault(files[key], []).append((buf, key))
+    loaded = 0
+    for path, items in by_file.items():
+        with safe_open(path, framework="pt") as handle:
+            for buf, key in items:
+                value = handle.get_tensor(key)
+                if value.shape != buf.shape:
+                    raise RuntimeError(f"buffer {key}: checkpoint shape {tuple(value.shape)} "
+                                       f"!= module shape {tuple(buf.shape)}")
+                if buf.device.type == "meta":
+                    value = value.to(device="cpu", dtype=buf.dtype)
+                    for owner, bname in owners[id(buf)]:
+                        owner._buffers[bname] = value
+                else:
+                    buf.copy_(value.to(dtype=buf.dtype))
+                loaded += 1
+    if verbose and (loaded or missing):
+        note = f", not in checkpoint (kept as built): {missing[:5]}" if missing else ""
+        print(f"  stream buffers: loaded {loaded}{note}", flush=True)
+    return loaded
+
+
 @torch.no_grad()
 def populate_from_hf_checkpoint(
     model: torch.nn.Module,

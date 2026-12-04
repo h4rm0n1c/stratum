@@ -56,7 +56,7 @@ class RegistryStagedLoadTest(TestCase):
         with patch(
             "stratum.upload.stream_load_and_quantize_module",
             return_value=NF4Stats(),
-        ) as stream_fn:
+        ) as stream_fn, patch("stratum.upload.load_persistent_buffers", return_value=0) as buffers_fn:
             _TinyArch().build(
                 model,
                 device_ids=[0],
@@ -66,6 +66,8 @@ class RegistryStagedLoadTest(TestCase):
             )
 
         self.assertEqual(stream_fn.call_count, 3)
+        # Persistent buffers (e.g. LFM2-MoE expert_bias) load from the same source.
+        self.assertEqual([call.args[1] for call in buffers_fn.call_args_list], ["example/model"] * 3)
         self.assertEqual(
             [call.args[1] for call in stream_fn.call_args_list],
             ["example/model", "example/model", "example/model"],
@@ -95,7 +97,7 @@ class RegistryStagedLoadTest(TestCase):
         with patch(
             "stratum.upload.stream_load_and_quantize_module",
             return_value=NF4Stats(),
-        ) as stream_fn:
+        ) as stream_fn, patch("stratum.upload.load_persistent_buffers", return_value=0):
             _TinyArch().build(
                 model,
                 device_ids=[0],
