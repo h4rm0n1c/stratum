@@ -9,14 +9,21 @@ state into each other.
 HF's ``Qwen3_5GatedDeltaNet.forward`` already supports this for a
 ``(1, tokens, hidden)`` batch when given ``seq_idx`` (causal_conv1d) and
 ``cu_seq_lens_q`` (flash-linear-attention ``chunk_gated_delta_rule``). The
-plain-PyTorch fallbacks ignore both, so in that case each sequence is run
-separately, which keeps memory linear.
+plain-PyTorch fallbacks cannot honour them, so in that case each sequence is
+run separately, which keeps memory linear.
+
+Transformers before ~5.2x stored the chosen kernels on the module
+(``causal_conv1d_fn``, ``chunk_gated_delta_rule``) and the torch fallbacks
+silently ignored boundaries. Newer releases (5.26) dispatch through
+module-level functions and raise ``ValueError`` when packed kwargs reach a
+fallback. Old layouts are checked up front; new ones are probed on the first
+packed call and the result is cached on the module.
 """
 
 from __future__ import annotations
 
 import types
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -25,9 +32,32 @@ from stratum.model.packed_attention import is_packed_mask
 
 _PATCHED_ATTR = "_stratum_packing_forward"
 
+# Generated HF modeling files copy these classes rather than subclassing, so
+# each model family is listed explicitly.
+_DELTANET_CLASSES = (
+    ("transformers.models.qwen3_5.modeling_qwen3_5", "Qwen3_5GatedDeltaNet"),
+    ("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe", "Qwen3_5MoeGatedDeltaNet"),
+    ("transformers.models.qwen4_exp.modeling_qwen4_exp", "Qwen4ExpTextGatedDeltaNet"),
+    ("transformers.models.qwen4_moe.modeling_qwen4_moe", "Qwen4MoeTextGatedDeltaNet"),
+)
 
-def _boundary_aware_kernels(module: nn.Module) -> bool:
-    """True when both kernels honour sequence boundaries."""
+
+_AWARE_ATTR = "_stratum_boundary_aware"
+_PACKED_FALLBACK_ERROR = "can't keep packed sequences apart"
+
+
+def _boundary_aware_kernels(module: nn.Module) -> Optional[bool]:
+    """Whether both kernels honour sequence boundaries.
+
+    ``None`` means unknown until the first packed call probes it (transformers
+    releases that choose kernels per call).
+    """
+    cached = getattr(module, _AWARE_ATTR, None)
+    if cached is not None:
+        return cached
+    legacy = hasattr(module, "causal_conv1d_fn") or hasattr(module, "chunk_gated_delta_rule")
+    if not legacy:
+        return None
     if getattr(module, "causal_conv1d_fn", None) is None:
         return False
     try:
@@ -57,54 +87,63 @@ def _packing_forward(self: nn.Module, hidden_states: torch.Tensor, *args: Any,
         raise ValueError(
             f"packed Gated DeltaNet expects (tokens, hidden), got {tuple(hidden_states.shape)}"
         )
-    if kwargs.get("cache_params") is not None or (args and args[0] is not None):
+    if (kwargs.get("cache_params") is not None or kwargs.get("cache") is not None
+            or (args and args[0] is not None)):
         raise NotImplementedError("packed Gated DeltaNet does not support KV/state caches")
-    kwargs.pop("cache_params", None)
+    for key in ("cache_params", "cache", "past_key_values"):
+        kwargs.pop(key, None)
     for key in ("seq_idx", "cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"):
         kwargs.pop(key, None)
 
     cu_seqlens = attention_mask["cu_seqlens"]
     total = hidden_states.shape[0]
-    if _boundary_aware_kernels(self):
-        out = original(
-            hidden_states.unsqueeze(0),
-            cache_params=None,
-            attention_mask=None,
-            seq_idx=seq_idx_from_cu_seqlens(cu_seqlens, total),
-            cu_seq_lens_q=cu_seqlens.to(torch.long),
-            **kwargs,
-        )
-        return out.squeeze(0)
+    if _boundary_aware_kernels(self) is not False:
+        try:
+            out = original(
+                hidden_states.unsqueeze(0),
+                attention_mask=None,
+                seq_idx=seq_idx_from_cu_seqlens(cu_seqlens, total),
+                cu_seq_lens_q=cu_seqlens.to(torch.long),
+                **kwargs,
+            )
+        except ValueError as exc:
+            if _PACKED_FALLBACK_ERROR not in str(exc):
+                raise
+            setattr(self, _AWARE_ATTR, False)
+        else:
+            setattr(self, _AWARE_ATTR, True)
+            return out.squeeze(0)
 
     # Fallback kernels ignore boundaries: run each sequence on its own.
     bounds = [int(x) for x in cu_seqlens.tolist()]
     if bounds[-1] != total:
         raise ValueError(f"cu_seqlens ends at {bounds[-1]} but hidden has {total} tokens")
     pieces = [
-        original(hidden_states[s:e].unsqueeze(0), cache_params=None, attention_mask=None,
-                 **kwargs).squeeze(0)
+        original(hidden_states[s:e].unsqueeze(0), attention_mask=None, **kwargs).squeeze(0)
         for s, e in zip(bounds[:-1], bounds[1:]) if e > s
     ]
     return torch.cat(pieces, dim=0)
 
 
 def patch_gated_deltanet_for_packing(model: nn.Module) -> int:
-    """Make every Qwen3.5 Gated DeltaNet in *model* accept packed batches.
+    """Make every Qwen3.5 / Qwen4 Gated DeltaNet in *model* accept packed batches.
 
     Overrides the instance ``forward`` so module names, PEFT adapters and
     checkpoint keys are unchanged. Unpacked calls go straight to the original
     forward. Returns the number of modules newly patched.
     """
-    try:
-        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
-        types_: tuple[type, ...] = (Qwen3_5GatedDeltaNet,)
-    except ImportError:  # pragma: no cover
+    import importlib
+
+    types_: tuple[type, ...] = ()
+    for module_name, class_name in _DELTANET_CLASSES:
+        try:
+            cls = getattr(importlib.import_module(module_name), class_name, None)
+        except ImportError:
+            continue
+        if cls is not None:
+            types_ += (cls,)
+    if not types_:  # pragma: no cover - transformers without these models
         return 0
-    try:
-        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeGatedDeltaNet
-        types_ = types_ + (Qwen3_5MoeGatedDeltaNet,)
-    except ImportError:
-        pass
     patched = 0
     for module in model.modules():
         if not isinstance(module, types_) or hasattr(module, _PATCHED_ATTR):

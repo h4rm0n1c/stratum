@@ -200,6 +200,30 @@ eager path recorded no stats, so QK-Clip silently never clipped.
   used plain `.to()`, which made PyTorch enable peer DMA. With `--p2p auto`
   (default) GPUs behind a translating IOMMU are host-staged instead. See
   Boundary Transfer.
+- **LFM2.5 router `expert_bias` was zero in the default build (fixed
+  2026-12-04).** The low-RSS streaming NF4 build loaded parameters only, so
+  LFM2-MoE's trained persistent `expert_bias` buffers (22 layers, values up to
+  0.41) kept their zero init and tokens routed to the wrong experts. Losses
+  were off by up to 0.2 per row against NF4-simulated HF; the Dec 3 check
+  happened to use rows that agreed. `load_persistent_buffers` now loads every
+  persistent buffer the checkpoint stores, updating the tensor in place
+  (`CheckpointedModule` reports inner buffers under wrapper names). Treat
+  LFM2.5 training from the default build before this date as routed with the
+  wrong bias. `--no-low-rss-nf4-build` was never affected.
+- **Packed LFM2.5 with more than one sample per micro-batch crashed**
+  (`seq_idx must have shape (batch_size, seqlen)`): packing produces 1-D
+  `seq_idx` and the ShortConv wrapper now passes `(1, tokens)` int32. Runs
+  with one sample per micro-batch never set `seq_idx`, which is why earlier
+  smokes passed.
+- **transformers 5.26.** Required for Qwen4. Gated DeltaNet now picks kernels
+  per call and raises for packed kwargs on a fallback, so the packing patch
+  probes once per module and caches the answer; Qwen3.5 decoder layers name
+  their type `block_type`, so routing uses the `linear_attn` submodule. Build
+  the image with `docker build -f Dockerfile.refresh --build-arg
+  STRATUM_REFRESH_TRANSFORMERS=5.26.0 ...`. After the bump, step-1 losses
+  still match HF: Qwen3.5-0.8B fp16 2.2864 = HF, NF4 2.6236 vs 2.6237;
+  LFM2.5 packed NF4 3.9723 vs 3.9732.
+- **Qwen4 MoE (`--model qwen4-moe`, `Qwen/Qwen4-35B-A3B`).** See "Qwen4" below.
 - **Blocked postfix loss** sums per-token cross-entropy in fp32. The fp16
   block sum overflowed and logged `loss: inf` (finite gradients) on LFM2.5.
 
@@ -615,6 +639,34 @@ Higher-rank tensors are reshaped to `[-1, last_dim]` before bitsandbytes
 `quantize_4bit` (which requires 2D input); `payload.shape` retains the original
 tensor shape so all dequant paths (`upload_stream`, `ensure_weights`,
 `NF4Prefetch.finalize`) reconstruct the correct-rank output tensor.
+
+### Qwen4 MoE adapter (added 2026-12-04)
+
+`stratum/model/qwen4_moe.py`, registered as `qwen4-moe`; HF reference is
+`modeling_qwen4_moe` (transformers 5.26, text-only `Qwen4MoeForCausalLM`; vision
+tower and MTP head are not loaded). What is new relative to Qwen3.5-MoE:
+
+| Piece | Stratum handling |
+|---|---|
+| Hyper-connections (`hc_count` residual streams, `*_hyper_connection` mixes) | Prefix repeats the embedding to `hc_count * hidden`; a patched decoder forward reproduces HF's mix/inject and adds packing; the postfix registers `hyper_connection_mixer` under its HF name and uses it as the final norm |
+| Per-layer n-gram embedding (PLE, ~20B params / 41 GB bf16) | `HostEmbedding` (`stratum/model/host_embedding.py`): table stays on the host, memory-mapped from the checkpoint's `ngram_embedding.shard_*` safetensors, only the needed rows uploaded. Token ids ride in the mask mapping (`PLE_IDS_KEY`); packed rows run PLE per sequence because its dilated conv cannot take `seq_idx` |
+| Qwen Sparse Attention (QSA indexer, budget 2048 tokens in blocks of 4) | Up to `budget + ratio - 1` (2051) tokens per sequence every block is selected, so QSA is exactly dense causal attention: Stratum runs the flash kernels (head_dim 256 on `flash_attn` and `flash_attn_v100`) and raises past that length. Packed rows of shorter samples are fine. A sparse kernel for longer sequences is future work |
+| Gated DeltaNet, MoE (256 experts, 8 + 1 shared), gated attention, partial RoPE | Shared with Qwen3.5 / Qwen3.5-MoE (packing, router logits, NF4 3D experts) |
+
+Validation on a tiny random Qwen4 with the real attention shapes (head_dim
+256, budget 2048), 2 GPUs (3080 + V100, no P2P):
+
+- CPU parity tests (`tests/test_qwen4_moe.py`): unpacked loss at the QSA
+  limit, batched, packed vs per-sequence HF, packed gradients for every
+  trained tensor, refusal past the limit, and the limit is tight.
+- `train.py` step-1 loss vs plain HF fp16: every row equal (e.g. 512 rows
+  8.3231 = 8.3231); six rows packed 8.3268 = HF 8.3268. NF4 (low-RSS
+  streaming, n-gram table memory-mapped): 8.3262 = NF4-simulated HF 8.3262,
+  123 NF4 tensors on both sides. Unpacked (`--no-packing`) NF4 rows match too.
+- 12 training steps with router aux loss: loss falls, GradScaler settles from
+  65536 to 16384 after two skips.
+
+Not yet run: the real `Qwen/Qwen4-35B-A3B` checkpoint (114 GB).
 
 ### Recent code-state changes (post-documentation)
 

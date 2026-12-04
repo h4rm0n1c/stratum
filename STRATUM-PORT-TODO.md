@@ -386,6 +386,21 @@ Source: `train_lfm25_roundpipe_lora.py:120-298`
   baseline guard prevents eroding adapters on heads whose base-model logits
   exceed the threshold.
 - [x] Blocked postfix loss fp16 sum overflow (`loss: inf`) fixed.
+- [x] LFM2.5 low-RSS build left router `expert_bias` at zero (2026-12-04);
+  persistent buffers now load from the checkpoint. Multi-sample packed LFM2.5
+  micro-batches crashed on 1-D `seq_idx`; fixed.
+- [x] transformers 5.26 (refresh image build arg); DeltaNet kernel probing and
+  `block_type` routing updated; Qwen3.5 and LFM2.5 re-verified against HF.
+- [x] Qwen4 MoE adapter phase 1 (`qwen4-moe`): hyper-connections, host-memory
+  n-gram embedding, QSA as dense flash up to 2051 tokens per sequence. Proven
+  against HF on tiny random models (CPU, both GPUs, fp16/NF4, packed).
+- [ ] Qwen4 phase 2: real `Qwen/Qwen4-35B-A3B` weights (114 GB) NF4 step-1 vs
+  NF4-simulated HF, 2-GPU smoke.
+- [ ] Qwen4 phase 3: top-k sparse QSA attention kernel (fwd+bwd, SM70/SM86)
+  for sequences over 2051 tokens.
+- [ ] Test hygiene: `test_adapters`, `test_moe`, `test_postfix_aux_loss` leave
+  a stub `transformers` in `sys.modules`, so later modules skip in a full
+  container run.
 - [x] Peer-copy policy (issue #2, @an80sPWNstar, 2026-12-03). 3090 + 5 P100
   on a Threadripper PRO with the AMD IOMMU translating: the first P100→P100
   boundary faulted (AMD-Vi IO_PAGE_FAULT, Xid 31, Xid 154 on every GPU) and

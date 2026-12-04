@@ -24,24 +24,28 @@ import torch.nn.functional as F
 from stratum.peer import to_device
 
 
+_MOE_BLOCK_CLASSES = (
+    ("transformers.models.lfm2_moe.modeling_lfm2_moe", "Lfm2MoeSparseMoeBlock"),
+    ("transformers.models.qwen3_moe.modeling_qwen3_moe", "Qwen3MoeSparseMoeBlock"),
+    ("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe", "Qwen3_5MoeSparseMoeBlock"),
+    ("transformers.models.qwen3_next.modeling_qwen3_next", "Qwen3NextSparseMoeBlock"),
+    ("transformers.models.qwen4_exp.modeling_qwen4_exp", "Qwen4ExpTextSparseMoeBlock"),
+    ("transformers.models.qwen4_moe.modeling_qwen4_moe", "Qwen4MoeTextSparseMoeBlock"),
+)
+
+
 def _collect_moe_block_types() -> list:
     """Return available MoE block types from installed transformers."""
+    import importlib
+
     types = []
-    try:
-        from transformers.models.lfm2_moe.modeling_lfm2_moe import Lfm2MoeSparseMoeBlock
-        types.append(Lfm2MoeSparseMoeBlock)
-    except (ImportError, ModuleNotFoundError):
-        pass
-    try:
-        from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
-        types.append(Qwen3MoeSparseMoeBlock)
-    except (ImportError, ModuleNotFoundError):
-        pass
-    try:
-        from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
-        types.append(Qwen3_5MoeSparseMoeBlock)
-    except (ImportError, ModuleNotFoundError):
-        pass
+    for module_name, class_name in _MOE_BLOCK_CLASSES:
+        try:
+            cls = getattr(importlib.import_module(module_name), class_name, None)
+        except ImportError:
+            continue
+        if cls is not None:
+            types.append(cls)
     return types
 
 

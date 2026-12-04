@@ -33,6 +33,7 @@ from stratum.context import (
     save_for_recompute,
 )
 from stratum.attention_backend import AttentionBackend, select_attention_backend
+from stratum.model.packed_attention import _eager_varlen
 from stratum.model.packed_linear_attention import patch_gated_deltanet_for_packing
 from stratum.qk_clip import flash_attention_with_qk_clip_stats, record_qk_clip_stats
 from stratum.moe import (
@@ -48,6 +49,22 @@ def _compat_mask_call(fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
     sig = inspect.signature(fn)
     return fn(**{k: v for k, v in kwargs.items() if k in sig.parameters})
 
+
+
+def decoder_layer_type(layer: nn.Module) -> str:
+    """``linear_attention`` or ``full_attention`` for an HF Qwen3.5-family layer.
+
+    HF has renamed this attribute across releases (``layer_type``, then
+    ``block_type`` in 5.26). Reading the wrong one routed every Gated DeltaNet
+    layer as full attention, so prefer the submodule that is actually present.
+    """
+    if hasattr(layer, "linear_attn"):
+        return "linear_attention"
+    for attr in ("block_type", "layer_type", "attention_type"):
+        value = getattr(layer, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    return "full_attention"
 
 
 class Qwen35FlashAttention(Qwen3_5Attention):
@@ -126,11 +143,30 @@ class Qwen35FlashAttention(Qwen3_5Attention):
 
             varlen_backend = self._select_varlen_flash_backend(hidden_states.device)
             if varlen_backend is None:
-                raise RuntimeError(
-                    f"no varlen flash-attention backend for Qwen3.5 layer "
-                    f"{self.layer_idx} on {hidden_states.device}"
-                )
+                if hidden_states.device.type == "cuda":
+                    raise RuntimeError(
+                        f"no varlen flash-attention backend for Qwen3.5 layer "
+                        f"{self.layer_idx} on {hidden_states.device}"
+                    )
+                # CPU/test-only: exact per-sequence causal attention.
+                record_qk_clip_stats(self, query_states, key_states, scaling=self.scaling,
+                                     cu_seqlens=cu_seqlens)
+                attn_output = _eager_varlen(query_states, key_states, value_states,
+                                            cu_seqlens, self.scaling)
+                attn_output = attn_output.reshape(n_tot, -1) * torch.sigmoid(gate)
+                return self.o_proj(attn_output), None
 
+            if not getattr(self, "_stratum_flash_backend_logged", False):
+                vprint({
+                    "event": "flash_attention_backend",
+                    "model": type(self).__name__,
+                    "layer": int(self.layer_idx),
+                    "backend": varlen_backend.name,
+                    "device": str(hidden_states.device),
+                    "packed": True,
+                    "head_dim": int(self.head_dim),
+                })
+                self._stratum_flash_backend_logged = True
             try:
                 flash_kwargs = dict(
                     cu_seqlens_q=cu_seqlens,
@@ -230,6 +266,13 @@ class Qwen35FlashAttention(Qwen3_5Attention):
                 )
             from transformers.models.llama.modeling_llama import eager_attention_forward
             record_qk_clip_stats(self, query_states, key_states, scaling=self.scaling)
+            if attention_mask is None:
+                # Flash mode builds no mask; the kernels are causal. Match that.
+                q_len, k_len = query_states.shape[-2], key_states.shape[-2]
+                attention_mask = torch.full(
+                    (q_len, k_len), float("-inf"), device=query_states.device,
+                    dtype=query_states.dtype,
+                ).triu(k_len - q_len + 1)[None, None]
             attn_output, _ = eager_attention_forward(
                 self, query_states, key_states, value_states,
                 attention_mask, dropout=0.0, scaling=self.scaling,
@@ -399,13 +442,7 @@ class Qwen35ForCausalLMWrappedLayer(nn.Module):
             isinstance(causal_mask, dict)
             and "cu_seqlens" in causal_mask
         )
-        # HF Qwen3.5 decoder layers name this ``layer_type``; reading only
-        # ``attention_type`` treated every Gated DeltaNet layer as full attention.
-        attention_type = (
-            getattr(self.layer, "attention_type", None)
-            or getattr(self.layer, "layer_type", None)
-            or "full_attention"
-        )
+        attention_type = decoder_layer_type(self.layer)
         if _is_packed:
             # Full attention selects flash varlen in Qwen35FlashAttention; Gated
             # DeltaNet layers use the packing forward (seq_idx / cu_seqlens).

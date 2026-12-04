@@ -80,6 +80,7 @@ def _register_builtin_architectures() -> None:
         "stratum.model.llama",
         "stratum.model.qwen3",
         "stratum.model.qwen3_moe",
+        "stratum.model.qwen4_moe",
     ):
         try:
             importlib.import_module(module_name)

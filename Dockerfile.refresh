@@ -26,6 +26,13 @@ RUN if [[ "${STRATUM_REFRESH_INSTALL_FLA}" == "1" ]]; then \
 
 RUN pip install --no-cache-dir "mlflow>=2.0"
 
+# Optional model-library bump without rebuilding CUDA/kernel layers, e.g.
+#   --build-arg STRATUM_REFRESH_TRANSFORMERS=5.26.0   (Qwen4 support)
+ARG STRATUM_REFRESH_TRANSFORMERS=
+RUN if [[ -n "${STRATUM_REFRESH_TRANSFORMERS}" ]]; then \
+        pip install --no-cache-dir "transformers==${STRATUM_REFRESH_TRANSFORMERS}"; \
+    fi
+
 RUN rm -rf /workspace/stratum /tmp/stratum-src
 
 WORKDIR /tmp/stratum-src

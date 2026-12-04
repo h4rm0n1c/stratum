@@ -47,8 +47,11 @@ class PackedDeltaNetTest(unittest.TestCase):
             # Plain-PyTorch kernels ignore sequence boundaries (as on GPUs
             # without fla/causal_conv1d support), so packing must split.
             from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
-            module.causal_conv1d_fn = None
-            module.chunk_gated_delta_rule = hf.torch_chunk_gated_delta_rule
+            from stratum.model.packed_linear_attention import _AWARE_ATTR
+            if hasattr(module, "causal_conv1d_fn"):  # transformers that store kernels on the module
+                module.causal_conv1d_fn = None
+                module.chunk_gated_delta_rule = hf.torch_chunk_gated_delta_rule
+            setattr(module, _AWARE_ATTR, False)
         x = torch.randn(sum(LENS), 64, device=device, dtype=dtype)
         separate = []
         start = 0
@@ -73,13 +76,20 @@ class PackedDeltaNetTest(unittest.TestCase):
         from stratum.model.packed_linear_attention import _boundary_aware_kernels
         self.assertFalse(_boundary_aware_kernels(module))
 
+    def test_cpu_probe_falls_back_to_each_sequence(self):
+        # On CPU no kernel keeps packed sequences apart. Newer transformers
+        # raise for packed kwargs; the patch must catch that and split.
+        module = self._check("cpu", torch.float32, 1e-4)
+        from stratum.model.packed_linear_attention import _boundary_aware_kernels
+        self.assertFalse(_boundary_aware_kernels(module))
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_cuda_boundary_aware_kernels(self):
         from stratum.model.packed_linear_attention import _boundary_aware_kernels
         dtype = torch.bfloat16 if torch.cuda.get_device_capability() >= (8, 0) else torch.float16
         module = self._check("cuda", dtype, 3e-2)
         if not _boundary_aware_kernels(module):
-            self.skipTest("fla/causal_conv1d kernels not available; fallback covered on CPU")
+            self.skipTest("fla/causal_conv1d kernels not available; fallback covered separately")
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_without_boundaries_sequences_would_leak(self):
